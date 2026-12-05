@@ -27,6 +27,7 @@ jobs:
 
       - name: Run go vet and go test
         run: |
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647" || true
           go vet ./...
           go test ./...
 
@@ -107,3 +108,4 @@ jobs:
           name: OpenHW Unified Gateway ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.event.inputs.tag }}
           generate_release_notes: true
           files: artifacts/*
+
