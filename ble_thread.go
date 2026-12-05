@@ -10,8 +10,83 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+type BLERoomClient struct {
+	Conn       *websocket.Conn
+	WriteMutex sync.Mutex
+}
+
+type BLERoom struct {
+	sync.Mutex
+	SessionId string
+	Clients   map[*BLERoomClient]bool
+}
+
+var (
+	bleRoomsMutex sync.Mutex
+	bleRooms      = make(map[string]*BLERoom)
+)
+
+func handleBLERoom(w http.ResponseWriter, r *http.Request, sessionId string) {
+	wsConn, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		fmt.Printf("[BLE Room] WS upgrade error: %v\n", err)
+		return
+	}
+	client := &BLERoomClient{Conn: wsConn}
+
+	bleRoomsMutex.Lock()
+	room, exists := bleRooms[sessionId]
+	if !exists {
+		room = &BLERoom{SessionId: sessionId, Clients: make(map[*BLERoomClient]bool)}
+		bleRooms[sessionId] = room
+		fmt.Printf("[BLE Room] Created room: %s\n", sessionId)
+	}
+	room.Lock()
+	room.Clients[client] = true
+	room.Unlock()
+	bleRoomsMutex.Unlock()
+
+	defer func() {
+		wsConn.Close()
+		room.Lock()
+		delete(room.Clients, client)
+		empty := len(room.Clients) == 0
+		room.Unlock()
+		if empty {
+			bleRoomsMutex.Lock()
+			delete(bleRooms, sessionId)
+			bleRoomsMutex.Unlock()
+		}
+	}()
+
+	for {
+		messageType, msg, err := wsConn.ReadMessage()
+		if err != nil {
+			return
+		}
+		if messageType != websocket.BinaryMessage {
+			continue
+		}
+		room.Lock()
+		for other := range room.Clients {
+			if other == client {
+				continue
+			}
+			other.WriteMutex.Lock()
+			_ = other.Conn.WriteMessage(websocket.BinaryMessage, msg)
+			other.WriteMutex.Unlock()
+		}
+		room.Unlock()
+	}
+}
+
 // handleBLEGateway proxies BLE HCI packets between browser WS and Bumble TCP
+// (or broadcasts H4 frames across a virtual BLE room when ?sessionId= is set).
 func handleBLEGateway(w http.ResponseWriter, r *http.Request) {
+	if sid := r.URL.Query().Get("sessionId"); sid != "" {
+		handleBLERoom(w, r, sid)
+		return
+	}
 	fmt.Printf("[BLE Gateway] Incoming connection request from %s\n", r.RemoteAddr)
 	wsConn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
