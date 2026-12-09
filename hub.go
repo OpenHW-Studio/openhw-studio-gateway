@@ -7,10 +7,16 @@ package main
 //
 // Per-frame hook order (first claim wins; claim = skip VN pipe AND room
 // broadcast):
-//   0. "RESET" text control (STM32 cli.mjs --connect rounds; also safe
-//      for ESP32/Pico — tears down this room + drops the shared VN).
+//   0. Text controls: "RESET" (STM32 cli.mjs --connect rounds; also safe
+//      for ESP32/Pico — tears down this room + drops the shared VN) and
+//      "AP_OWNER" (exact string, no args — the sender claims .4.1 as a
+//      guest soft AP before its first ARP announces it; see
+//      room.ClaimAPOwner). Any other text is ignored.
 //   1. snoopVStaRaw  (ESP32 Soft-AP 802.11 medium frames — vsta.go)
-//   2. DHCP dport 67 (all boards — dhcp.go; never enters gVisor)
+//   2. DHCP dport 67 (all boards — dhcp.go; never enters gVisor). In a
+//      claimed-AP room (room.APOwnerSet) the gateway does NOT serve the
+//      lease: the packet is broadcast to room peers only, exactly like
+//      the ARP-yield branch, so the guest AP's own DHCP server answers.
 //   3. sendARPReply  (gateway .4.1 ARP, all boards — dhcp.go)
 //   4. divertUDPForward (CoAP-style UDP server replies — dhcp.go)
 //   5. snoopIPv6     (ESP32 handcrafted IPv6 — ipv6.go)
@@ -19,7 +25,11 @@ package main
 //      handshake (unicast RA via raTargets) stay on the ESP32 path; all
 //      other v6 frames use the Pico path. Both paths claim with `continue`.
 //   6. ESP-NOW magic E5 50 4E 57 (room broadcast, never gVisor)
-// Everything else: VN pipe feed + room broadcast (shared L2 hub).
+// Everything else: VN pipe feed + room broadcast (shared L2 hub) — EXCEPT
+// in a claimed-AP room, where feedVN is skipped entirely (room broadcast
+// only): gVisor owns the same .1 in this room, so feeding guest-AP frames
+// makes it emit RSTs toward the guest server IP that abort the guest's
+// HTTP connections. See shouldFeedVN / shouldServeDHCP below.
 
 import (
 	"context"
@@ -58,6 +68,27 @@ func (r *Room) APOwnerSet() bool {
 	r.Lock()
 	defer r.Unlock()
 	return r.apOwner != nil
+}
+
+// shouldServeDHCP reports whether the gateway's own DHCP server (the
+// handleDHCP hook below) should answer a dport-67 frame in this room.
+// In a claimed-AP room the guest soft AP owns .1 and runs the DHCP
+// server its relayed station must lease from, so the gateway yields:
+// the frame is broadcast to room peers only, never served, never VN'd.
+func shouldServeDHCP(room *Room) bool {
+	return !room.APOwnerSet()
+}
+
+// shouldFeedVN reports whether a frame that reached the end of the hook
+// chain should also be fed to the room's gVisor pipe. ESP-NOW frames
+// never feed gVisor (raw 802.11 bytes); frames in a claimed-AP room
+// never feed it either — gVisor owns the same .1 address in that room,
+// so guest-AP traffic fed to it draws RSTs toward the guest server IP
+// that abort its HTTP connections. Claimed-AP rooms are room-broadcast
+// only, which is exactly the traffic the guest AP and its station need
+// to hear each other. Unclaimed rooms are unchanged.
+func shouldFeedVN(room *Room, isEspNow bool) bool {
+	return !isEspNow && !room.APOwnerSet()
 }
 
 // handleClient reads Ethernet frames from a specific WebSocket client and multiplexes them.
@@ -109,6 +140,18 @@ func handleClient(client *Client, room *Room) {
 		// rounds): tear down this room and drop the shared gVisor stack
 		// so the next connection starts with a clean session table.
 		if messageType == websocket.TextMessage {
+			// Explicit guest-AP claim (exact string, no args): the
+			// sender owns 192.168.4.1 in this room. Cheap and strictly
+			// weaker than "RESET" below (which any room member can
+			// already use to tear the room down), and it closes the
+			// race where a relayed station's DHCP DISCOVER arrives
+			// before the AP's first ARP-with-sender-.1 has taught the
+			// gateway the claim. ARP-snooping (below) remains as the
+			// implicit claim path.
+			if string(msg) == "AP_OWNER" {
+				room.ClaimAPOwner(client)
+				continue
+			}
 			if string(msg) == "RESET" {
 				fmt.Printf("[Network Gateway] RESET requested for room %s — clearing gVisor session state\n", room.SessionId)
 				room.Cancel()
@@ -190,6 +233,16 @@ func handleClient(client *Client, room *Room) {
 			if udpLayer := packet.Layer(layers.LayerTypeUDP); udpLayer != nil {
 				udp, _ := udpLayer.(*layers.UDP)
 				if udp.DstPort == 67 {
+					if !shouldServeDHCP(room) {
+						// A guest soft AP owns .1 in this room and
+						// runs its own DHCP server: broadcast to
+						// room peers only (never gVisor, never a
+						// gateway lease) so the relayed station
+						// leases from the AP — same yield as the
+						// ARP branch above.
+						broadcastOthers(room, client, msg)
+						continue
+					}
 					handleDHCP(msg, packet, client, room)
 					continue // DO NOT forward to gVisor or other clients!
 				}
@@ -226,8 +279,9 @@ func handleClient(client *Client, room *Room) {
 			// to room peers but NEVER feed gVisor (it would choke on the
 			// 802.11 bytes as Ethernet). Peers strip the magic on receipt.
 			isEspNow := len(msg) > 4 && msg[0] == 0xE5 && msg[1] == 0x50 && msg[2] == 0x4E && msg[3] == 0x57
-			if !isEspNow {
-				// 1. Send frame to gVisor stack
+			if shouldFeedVN(room, isEspNow) {
+				// 1. Send frame to gVisor stack (skipped in ESP-NOW
+				// frames and in claimed-AP rooms — see shouldFeedVN)
 				if err := feedVN(room, msg); err != nil {
 					fmt.Printf("[Room %s] Pipe Write Error: %v\n", room.SessionId, err)
 					return

@@ -54,7 +54,12 @@ type Room struct {
 	// room has an apOwner the gateway must NOT answer ARP requests for
 	// .1 with its own MAC: that would steal the request from the real
 	// owner and the joining STA could never reach the AP-hosted server.
-	// The claim is learned from the member's own frames (see hub.go).
+	// It must also not serve DHCP leases (the AP's own DHCP server leases
+	// its station) and not feed frames to gVisor (which owns the same .1
+	// in this room and would RST the guest's connections) — claimed-AP
+	// rooms are room-broadcast only for those paths (see hub.go).
+	// The claim is learned from the member's own frames or the explicit
+	// "AP_OWNER" text control (see hub.go).
 	apOwner *Client
 }
 
