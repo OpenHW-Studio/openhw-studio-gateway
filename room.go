@@ -53,14 +53,23 @@ type Room struct {
 	// AP netif to .1, the same address the gateway hands out). While a
 	// room has an apOwner the gateway must NOT answer ARP requests for
 	// .1 with its own MAC: that would steal the request from the real
-	// owner and the joining STA could never reach the AP-hosted server.
-	// It must also not serve DHCP leases (the AP's own DHCP server leases
-	// its station) and not feed frames to gVisor (which owns the same .1
-	// in this room and would RST the guest's connections) — claimed-AP
-	// rooms are room-broadcast only for those paths (see hub.go).
-	// The claim is learned from the member's own frames or the explicit
-	// "AP_OWNER" text control (see hub.go).
+	// owner and the joining STA could never reach the AP-hosted server
+	// (this ARP yield is room-wide and unscopable — .1 has one identity
+	// per room; see hub.go). DHCP and the gVisor VN feed yield only to
+	// AP-owned traffic (the claiming client's frames + frames touching
+	// its learned MACs, see shouldServeDHCP/shouldFeedVN in hub.go):
+	// the AP's own DHCP server leases its relayed station, and gVisor
+	// (which owns the same .1 in this room) must not RST the guest's
+	// connections — while foreign boards in the room keep gateway DHCP
+	// and host networking. The claim is learned from the member's own
+	// frames or the explicit "AP_OWNER" text control (see hub.go).
 	apOwner *Client
+
+	// apOwnerMACs are the Ethernet MACs learned on the apOwner's
+	// connection (the AP MAC itself + relayed-station MACs riding that
+	// socket), used to recognize AP-owned flows arriving on other
+	// clients. Cleared when the claim moves or the owner disconnects.
+	apOwnerMACs []net.HardwareAddr
 }
 
 var (
@@ -179,9 +188,12 @@ func removeClient(client *Client, room *Room) {
 	delete(room.Clients, client)
 	isEmpty := len(room.Clients) == 0
 	// A soft AP that left the room releases the gateway address back to
-	// the gateway (the next ARP for .1 is answered by the gateway again).
+	// the gateway (the next ARP for .1 is answered by the gateway again),
+	// and its learned MACs are forgotten so no traffic stays VN-skipped
+	// under a stale claim.
 	if room.apOwner == client {
 		room.apOwner = nil
+		room.apOwnerMACs = nil
 	}
 	room.Unlock()
 	fmt.Println("[Network Gateway] Client disconnected.")

@@ -1,12 +1,17 @@
 package main
 
-// Hub-level tests for the claimed-AP yield (see hub.go): when a room has
-// an AP owner (room.APOwnerSet), the gateway must (a) NOT serve DHCP —
-// the DISCOVER is broadcast to room peers only so the guest AP's own
-// DHCP server leases its station — and (b) NOT feed frames to gVisor
-// (gVisor owns the same .1 in that room and RSTs the guest's HTTP
-// connections). Unclaimed rooms keep the old behaviour byte-for-byte:
-// gateway DHCP OFFER + VN feed + room broadcast.
+// Hub-level tests for the claimed-AP yield (see hub.go), scoped to the
+// claiming client: when a room has an AP owner (room.APOwnerSet), the
+// gateway must (a) NOT serve DHCP to the OWNER's connection — the
+// DISCOVER is broadcast to room peers only so the guest AP's own DHCP
+// server leases its relayed station — while foreign clients still get
+// gateway leases (silently, never broadcast to the AP: no duplicate
+// offers); and (b) NOT feed AP-owned frames to gVisor (owner-conn
+// frames, frames touching the owner's learned MACs, frames sourcing
+// .1 — gVisor owns the same .1 in that room and RSTs the guest's HTTP
+// connections), while foreign frames still feed the VN. Disconnecting
+// the owner clears the scope. Unclaimed rooms keep the old behaviour
+// byte-for-byte: gateway DHCP OFFER + VN feed + room broadcast.
 //
 // These tests drive the REAL handleClient loop over WebSockets with a
 // hand-built Room whose VN pipe is a loopback TCP pair drained by the
@@ -34,6 +39,7 @@ var (
 	apyAPMAC      = net.HardwareAddr{0x02, 0xaa, 0x00, 0x00, 0x00, 0x01}
 	apyStationMAC = net.HardwareAddr{0x02, 0xaa, 0x00, 0x00, 0x00, 0x02}
 	apyExtraMAC   = net.HardwareAddr{0x02, 0xaa, 0x00, 0x00, 0x00, 0x03}
+	apyForeignMAC = net.HardwareAddr{0x02, 0xaa, 0x00, 0x00, 0x00, 0x63}
 	apyBcastMAC   = net.HardwareAddr{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 )
 
@@ -280,21 +286,64 @@ func apyAssertNoVN(t *testing.T, h *apyHarness, d time.Duration) {
 
 func TestGatePredicates(t *testing.T) {
 	room := &Room{Clients: make(map[*Client]bool)}
-	if !shouldServeDHCP(room) || !shouldFeedVN(room, false) {
-		t.Fatal("unclaimed room: want DHCP served and VN fed")
+	owner := &Client{}
+	foreign := &Client{}
+	gen := apyGenericFrame() // src stationMAC -> gwMAC, .50 -> .1:80
+
+	// Unclaimed: byte-identical old behaviour for every sender.
+	if !shouldServeDHCP(room, owner) || !shouldServeDHCP(room, foreign) || !shouldServeDHCP(room, nil) {
+		t.Fatal("unclaimed room: want DHCP served for all senders")
 	}
-	if shouldFeedVN(room, true) {
+	if !shouldFeedVN(room, foreign, false, gen) || !shouldFeedVN(room, owner, false, gen) {
+		t.Fatal("unclaimed room: want VN fed for all senders")
+	}
+	if shouldFeedVN(room, foreign, true, gen) {
 		t.Fatal("ESP-NOW frame must never feed VN")
 	}
-	room.ClaimAPOwner(&Client{})
+
+	room.ClaimAPOwner(owner)
 	if !room.APOwnerSet() {
 		t.Fatal("ClaimAPOwner did not stick")
 	}
-	if shouldServeDHCP(room) {
-		t.Fatal("claimed-AP room: gateway DHCP must yield to the guest AP")
+	// DHCP: only the owner's connection yields; foreign still served.
+	if shouldServeDHCP(room, owner) {
+		t.Fatal("claimed-AP room: owner DISCOVER must yield to the guest AP")
 	}
-	if shouldFeedVN(room, false) {
-		t.Fatal("claimed-AP room: VN feed must be skipped (RST poison)")
+	if !shouldServeDHCP(room, foreign) || !shouldServeDHCP(room, nil) {
+		t.Fatal("claimed-AP room: foreign DHCP must still be served by the gateway")
+	}
+	// VN: owner-conn frames withheld; foreign frames to the gateway MAC
+	// (including gateway services at .1) still fed.
+	if shouldFeedVN(room, owner, false, gen) {
+		t.Fatal("claimed-AP room: owner-conn frame must not feed VN (RST poison)")
+	}
+	if !shouldFeedVN(room, foreign, false, gen) {
+		t.Fatal("claimed-AP room: foreign frame to gateway MAC must still feed VN")
+	}
+	// MAC scoping: once the AP MAC is learned from the owner, foreign
+	// frames to/from it are AP-owned; non-owner learning is a no-op.
+	room.learnAPOwnerMAC(owner, apyAPMAC)
+	room.learnAPOwnerMAC(foreign, apyExtraMAC) // must NOT stick
+	if room.hasAPOwnerMAC(apyExtraMAC) {
+		t.Fatal("learnAPOwnerMAC accepted a MAC from a non-owner")
+	}
+	toAP := apyIPv4UDP(apyAPMAC, apyStationMAC, apyIP4(192, 168, 4, 50), apyIP4(192, 168, 4, 1), 12345, 41010, []byte("x"))
+	fromAP := apyIPv4UDP(apyStationMAC, apyAPMAC, apyIP4(192, 168, 4, 1), apyIP4(192, 168, 4, 50), 41010, 12345, []byte("x"))
+	if shouldFeedVN(room, foreign, false, toAP) {
+		t.Fatal("claimed-AP room: foreign frame TO the AP MAC must not feed VN")
+	}
+	if shouldFeedVN(room, foreign, false, fromAP) {
+		t.Fatal("claimed-AP room: foreign frame FROM the AP MAC must not feed VN")
+	}
+	// .1-sourced frames are AP-owned by definition, whatever the MACs.
+	srcDot1 := apyIPv4UDP(tGwMAC, apyExtraMAC, apyIP4(192, 168, 4, 1), apyIP4(192, 168, 4, 50), 41010, 12345, []byte("x"))
+	if shouldFeedVN(room, foreign, false, srcDot1) {
+		t.Fatal("claimed-AP room: frame sourcing .1 must not feed VN")
+	}
+	// Moving the claim resets the learned MACs.
+	room.ClaimAPOwner(&Client{})
+	if !shouldFeedVN(room, foreign, false, toAP) {
+		t.Fatal("claim change must clear learned owner MACs (frame to old AP MAC feeds VN)")
 	}
 }
 
@@ -313,54 +362,195 @@ func claimedAPRoom(t *testing.T, name string, claim func(t *testing.T, a *websoc
 	return h, a, aCh, b, bCh
 }
 
-func TestClaimedAPViaARP_YieldsDHCPAndVN(t *testing.T) {
+func TestClaimedAPViaARP_OwnerScopedYield(t *testing.T) {
 	claim := func(t *testing.T, a *websocket.Conn) {
 		if err := a.WriteMessage(websocket.BinaryMessage, apyARPClaim()); err != nil {
 			t.Fatal(err)
 		}
 	}
 	h, a, aCh, b, bCh := claimedAPRoom(t, "apy-arp", claim)
-	_ = a
 
-	// (a) Station DISCOVER: broadcast to the AP peer, NO gateway OFFER
-	// to the sender, NO VN feed. The broadcast reaching A at all proves
-	// the yield branch ran (the old code would have answered B and
-	// broadcast nothing).
+	// (a) Owner-conn DISCOVER (relayed station riding the AP owner's
+	// socket, ESP32 wifiSta topology): broadcast to the peer, NO
+	// gateway OFFER to the owner, NO VN feed — the guest AP leases it.
 	discover := apyDHCPFrame(apyStationMAC)
-	if err := b.WriteMessage(websocket.BinaryMessage, discover); err != nil {
+	if err := a.WriteMessage(websocket.BinaryMessage, discover); err != nil {
 		t.Fatal(err)
 	}
-	got := apyNextBinary(t, aCh, "", 2*time.Second)
+	got := apyNextBinary(t, bCh, "", 2*time.Second)
 	if len(got) != len(discover) {
-		t.Fatalf("AP peer got %d bytes, want the %d-byte DISCOVER broadcast", len(got), len(discover))
+		t.Fatalf("peer got %d bytes, want the %d-byte DISCOVER broadcast", len(got), len(discover))
 	}
-	apyAssertSilent(t, "station must get no gateway OFFER", bCh, 300*time.Millisecond)
+	apyAssertSilent(t, "owner must get no gateway OFFER (ARP claim)", aCh, 300*time.Millisecond)
 	apyAssertNoVN(t, h, 200*time.Millisecond)
 
-	// (b) Ordinary frame in the claimed room: broadcast only, no VN.
+	// (b) Foreign DISCOVER on B: gateway OFFER to B, and NOT broadcast
+	// to the AP (silence on A proves no duplicate-offer exposure).
+	if err := b.WriteMessage(websocket.BinaryMessage, apyDHCPFrame(apyExtraMAC)); err != nil {
+		t.Fatal(err)
+	}
+	if apyDHCPOffer(t, bCh, 3*time.Second) == nil {
+		t.Fatal("foreign DISCOVER got no gateway OFFER in claimed room")
+	}
+	apyAssertSilent(t, "foreign DISCOVER must not be broadcast to the AP", aCh, 300*time.Millisecond)
+	apyAssertNoVN(t, h, 200*time.Millisecond) // DHCP never feeds VN, either way
+
+	// (c) Owner-conn ordinary frame: broadcast only, no VN.
 	gen := apyGenericFrame()
+	if err := a.WriteMessage(websocket.BinaryMessage, gen); err != nil {
+		t.Fatal(err)
+	}
+	apyNextBinary(t, bCh, "", 2*time.Second)
+	apyAssertNoVN(t, h, 300*time.Millisecond)
+
+	// (d) Foreign ordinary frame to the gateway MAC: VN fed verbatim
+	// AND broadcast to the AP peer (foreign board keeps host networking).
+	// Distinct foreign MAC/IP: the station MAC above was legitimately
+	// learned as AP-side when it rode the owner's connection in (a).
+	gen = apyIPv4UDP(tGwMAC, apyForeignMAC, apyIP4(192, 168, 4, 99), apyIP4(192, 168, 4, 1), 12345, 80, []byte("guest-http-ish"))
 	if err := b.WriteMessage(websocket.BinaryMessage, gen); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case f := <-h.vn:
+		if string(f) != string(gen) {
+			t.Fatalf("VN got %d bytes, want the foreign generic frame verbatim", len(f))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("foreign frame was not fed to VN in claimed room")
+	}
+	apyNextBinary(t, aCh, "", 2*time.Second)
+
+	// (e) Foreign frame TO the AP MAC (station board on its own socket,
+	// Pico topology): broadcast to the AP, but NOT fed to VN — the AP
+	// MAC was learned from the ARP claim frame. Draining the VN channel
+	// first so only this frame's (non-)feed is observed.
+	toAP := apyIPv4UDP(apyAPMAC, apyStationMAC, apyIP4(192, 168, 4, 50), apyIP4(192, 168, 4, 1), 12345, 41010, []byte("hello-ap"))
+	if err := b.WriteMessage(websocket.BinaryMessage, toAP); err != nil {
+		t.Fatal(err)
+	}
+	apyNextBinary(t, aCh, "", 2*time.Second)
+	apyAssertNoVN(t, h, 300*time.Millisecond)
+
+	// (f) Foreign frame SOURCING .1: AP-owned by definition, no VN.
+	srcDot1 := apyIPv4UDP(tGwMAC, apyExtraMAC, apyIP4(192, 168, 4, 1), apyIP4(192, 168, 4, 50), 41010, 12345, []byte("spoof"))
+	if err := b.WriteMessage(websocket.BinaryMessage, srcDot1); err != nil {
 		t.Fatal(err)
 	}
 	apyNextBinary(t, aCh, "", 2*time.Second)
 	apyAssertNoVN(t, h, 300*time.Millisecond)
 }
 
-func TestClaimedAPViaTextToken_YieldsDHCPAndVN(t *testing.T) {
+func TestClaimedAPViaTextToken_OwnerScopedYield(t *testing.T) {
 	claim := func(t *testing.T, a *websocket.Conn) {
 		if err := a.WriteMessage(websocket.TextMessage, []byte("AP_OWNER")); err != nil {
 			t.Fatal(err)
 		}
 	}
-	h, _, aCh, b, bCh := claimedAPRoom(t, "apy-token", claim)
+	h, a, aCh, b, bCh := claimedAPRoom(t, "apy-token", claim)
 
+	// (a) Owner-conn DISCOVER before any MAC is learned (token claim):
+	// sender-scoped yield alone must broadcast it, never serve it.
 	discover := apyDHCPFrame(apyStationMAC)
-	if err := b.WriteMessage(websocket.BinaryMessage, discover); err != nil {
+	if err := a.WriteMessage(websocket.BinaryMessage, discover); err != nil {
+		t.Fatal(err)
+	}
+	apyNextBinary(t, bCh, "", 2*time.Second)
+	apyAssertSilent(t, "owner must get no gateway OFFER (token claim)", aCh, 300*time.Millisecond)
+
+	// (b) Foreign DISCOVER on B: gateway OFFER, nothing to the AP.
+	if err := b.WriteMessage(websocket.BinaryMessage, apyDHCPFrame(apyExtraMAC)); err != nil {
+		t.Fatal(err)
+	}
+	if apyDHCPOffer(t, bCh, 3*time.Second) == nil {
+		t.Fatal("foreign DISCOVER got no gateway OFFER (token claim)")
+	}
+	apyAssertSilent(t, "foreign DISCOVER must not reach the AP (token claim)", aCh, 300*time.Millisecond)
+
+	// (c) Owner-conn frame from the AP MAC: broadcast, no VN — and it
+	// teaches the gateway the AP MAC for cross-socket scoping.
+	apFrame := apyIPv4UDP(tGwMAC, apyAPMAC, apyIP4(192, 168, 4, 1), apyIP4(192, 168, 4, 50), 41010, 12345, []byte("ap-orig"))
+	if err := a.WriteMessage(websocket.BinaryMessage, apFrame); err != nil {
+		t.Fatal(err)
+	}
+	apyNextBinary(t, bCh, "", 2*time.Second)
+	apyAssertNoVN(t, h, 300*time.Millisecond)
+
+	// (d) Foreign frame TO the now-learned AP MAC: broadcast, no VN.
+	toAP := apyIPv4UDP(apyAPMAC, apyStationMAC, apyIP4(192, 168, 4, 50), apyIP4(192, 168, 4, 1), 12345, 41010, []byte("hello-ap"))
+	if err := b.WriteMessage(websocket.BinaryMessage, toAP); err != nil {
 		t.Fatal(err)
 	}
 	apyNextBinary(t, aCh, "", 2*time.Second)
-	apyAssertSilent(t, "station must get no gateway OFFER (token claim)", bCh, 300*time.Millisecond)
+	apyAssertNoVN(t, h, 300*time.Millisecond)
+
+	// (e) Foreign frame to the gateway MAC still feeds VN. Distinct
+	// foreign MAC/IP (the station MAC was learned AP-side via the
+	// owner's connection in (a)/(c) neighbourhood).
+	gen := apyIPv4UDP(tGwMAC, apyForeignMAC, apyIP4(192, 168, 4, 99), apyIP4(192, 168, 4, 1), 12345, 80, []byte("guest-http-ish"))
+	if err := b.WriteMessage(websocket.BinaryMessage, gen); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case f := <-h.vn:
+		if string(f) != string(gen) {
+			t.Fatalf("VN got %d bytes, want the foreign generic frame verbatim", len(f))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("foreign frame was not fed to VN (token claim)")
+	}
+	apyNextBinary(t, aCh, "", 2*time.Second)
+}
+
+func TestClaimDisconnectClearsScope(t *testing.T) {
+	claim := func(t *testing.T, a *websocket.Conn) {
+		if err := a.WriteMessage(websocket.TextMessage, []byte("AP_OWNER")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, a, aCh, b, bCh := claimedAPRoom(t, "apy-disc", claim)
+
+	// Teach the AP MAC via the owner conn, then prove scoping is live:
+	// a foreign frame to the AP MAC is broadcast but not VN-fed.
+	apFrame := apyIPv4UDP(tGwMAC, apyAPMAC, apyIP4(192, 168, 4, 1), apyIP4(192, 168, 4, 50), 41010, 12345, []byte("ap-orig"))
+	if err := a.WriteMessage(websocket.BinaryMessage, apFrame); err != nil {
+		t.Fatal(err)
+	}
+	apyNextBinary(t, bCh, "", 2*time.Second)
 	apyAssertNoVN(t, h, 200*time.Millisecond)
+	toAP := apyIPv4UDP(apyAPMAC, apyStationMAC, apyIP4(192, 168, 4, 50), apyIP4(192, 168, 4, 1), 12345, 41010, []byte("hello-ap"))
+	if err := b.WriteMessage(websocket.BinaryMessage, toAP); err != nil {
+		t.Fatal(err)
+	}
+	apyNextBinary(t, aCh, "", 2*time.Second)
+	apyAssertNoVN(t, h, 300*time.Millisecond)
+
+	// Owner disconnects: claim + learned MACs clear (removeClient).
+	a.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for h.room.APOwnerSet() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if h.room.APOwnerSet() {
+		t.Fatal("AP claim did not clear on owner disconnect")
+	}
+	if h.room.hasAPOwnerMAC(apyAPMAC) {
+		t.Fatal("learned owner MACs did not clear on owner disconnect")
+	}
+
+	// The same foreign frame to the old AP MAC now feeds VN again
+	// (unclaimed room), and foreign DHCP is served as before.
+	if err := b.WriteMessage(websocket.BinaryMessage, toAP); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case f := <-h.vn:
+		if string(f) != string(toAP) {
+			t.Fatalf("VN got %d bytes, want the toAP frame verbatim after disconnect", len(f))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("frame to old AP MAC was not VN-fed after owner disconnect cleared the scope")
+	}
 }
 
 func TestUnclaimedRoom_UnchangedDHCPAndVN(t *testing.T) {
