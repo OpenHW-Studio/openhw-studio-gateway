@@ -21,8 +21,8 @@ func TestCANCodecRoundTrip(t *testing.T) {
 		{Ctrl: 0, ID: 0x7DF, Flags: 0, Data: []byte{0x02, 0x01, 0x0C}},
 		{Ctrl: 1, ID: 0x123, Flags: 0, Data: nil},
 		{Ctrl: 0, ID: 0x18DAF110, Flags: canFlagExt, Data: []byte{0x10, 0x22}},
-		{Ctrl: 2, ID: 0x7FF, Flags: canFlagRTR, Data: []byte{0, 0, 0, 0, 0, 0, 0, 8}},
-		{Ctrl: 0, ID: 0x12345678, Flags: canFlagExt | canFlagRTR, Data: nil},
+		{Ctrl: 2, ID: 0x7FF, Flags: canFlagRTR, Len: 8},
+		{Ctrl: 0, ID: 0x12345678, Flags: canFlagExt | canFlagRTR, Len: 3},
 		{Ctrl: 0, ID: 0x100, Flags: canFlagFD, Data: fdData},
 		{Ctrl: 0, ID: 0x100, Flags: canFlagFD | canFlagBRS, Data: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}},
 		{Ctrl: 0, ID: 0x1FFFFFFF, Flags: canFlagExt | canFlagFD | canFlagBRS, Data: fdData},
@@ -32,14 +32,22 @@ func TestCANCodecRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("case %d encode: %v", i, err)
 		}
-		if len(wire) != canWireHeaderLen+len(want.Data) || wire[0] != want.Ctrl || int(wire[6]) != len(want.Data) || wire[5] != want.Flags {
+		wantLen := want.Len
+		if wantLen == 0 {
+			wantLen = len(want.Data)
+		}
+		wantPresent := wantLen
+		if want.Flags&canFlagRTR != 0 {
+			wantPresent = 0
+		}
+		if len(wire) != canWireHeaderLen+wantPresent || wire[0] != want.Ctrl || int(wire[6]) != wantLen || wire[5] != want.Flags {
 			t.Fatalf("case %d wire shape wrong: %x", i, wire)
 		}
 		got, err := decodeCANFrame(wire)
 		if err != nil {
 			t.Fatalf("case %d decode: %v", i, err)
 		}
-		if got.Ctrl != want.Ctrl || got.ID != want.ID || got.Flags != want.Flags || !bytes.Equal(got.Data, want.Data) {
+		if got.Ctrl != want.Ctrl || got.ID != want.ID || got.Flags != want.Flags || got.Len != wantLen || !bytes.Equal(got.Data, want.Data) {
 			t.Fatalf("case %d round-trip = %+v, want %+v", i, got, want)
 		}
 	}
@@ -67,16 +75,17 @@ func TestCANCodecExactBytes(t *testing.T) {
 func TestCANDecodeGuards(t *testing.T) {
 	valid, _ := encodeCANFrame(canFrame{Ctrl: 0, ID: 0x7DF, Data: []byte{1, 2, 3, 4, 5, 6, 7, 8}})
 	bad := map[string][]byte{
-		"empty":             {},
-		"short header":      valid[:6],
-		"truncated payload": valid[:len(valid)-1],
-		"trailing junk":     append(append([]byte(nil), valid...), 0xFF),
-		"len over 64":       {0, 0xDF, 0x07, 0, 0, canFlagFD, 65},
-		"classic len 9":     {0, 0xDF, 0x07, 0, 0, 0, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9},
-		"std id too large":  {0, 0x00, 0x08, 0, 0, 0, 0},
-		"ext id too large":  {0, 0x00, 0x00, 0x00, 0x20, canFlagExt, 0},
-		"unknown flag bit":  {0, 0xDF, 0x07, 0, 0, 0x10, 0},
-		"len byte mismatch": {0, 0xDF, 0x07, 0, 0, 0, 4, 1, 2},
+		"empty":                {},
+		"short header":         valid[:6],
+		"truncated payload":    valid[:len(valid)-1],
+		"trailing junk":        append(append([]byte(nil), valid...), 0xFF),
+		"len over 64":          {0, 0xDF, 0x07, 0, 0, canFlagFD, 65},
+		"classic len 9":        {0, 0xDF, 0x07, 0, 0, 0, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+		"std id too large":     {0, 0x00, 0x08, 0, 0, 0, 0},
+		"ext id too large":     {0, 0x00, 0x00, 0x00, 0x20, canFlagExt, 0},
+		"unknown flag bit":     {0, 0xDF, 0x07, 0, 0, 0x10, 0},
+		"len byte mismatch":    {0, 0xDF, 0x07, 0, 0, 0, 4, 1, 2},
+		"rtr trailing payload": {0, 0xDF, 0x07, 0, 0, canFlagRTR, 8, 0},
 	}
 	for name, msg := range bad {
 		if _, err := decodeCANFrame(msg); err == nil {
@@ -87,6 +96,19 @@ func TestCANDecodeGuards(t *testing.T) {
 	fd9 := append([]byte{0, 0xDF, 0x07, 0, 0, canFlagFD, 9}, make([]byte, 9)...)
 	if _, err := decodeCANFrame(fd9); err != nil {
 		t.Fatalf("fd len 9 should decode: %v", err)
+	}
+	// Frontend/engine RTR wire shape: header only, len byte = requested length.
+	rtrWire := []byte{0x02, 0xFF, 0x07, 0x00, 0x00, canFlagRTR, 8}
+	gotRTR, err := decodeCANFrame(rtrWire)
+	if err != nil {
+		t.Fatalf("rtr header-only frame should decode: %v", err)
+	}
+	if gotRTR.Ctrl != 2 || gotRTR.ID != 0x7FF || gotRTR.Flags != canFlagRTR || gotRTR.Len != 8 || len(gotRTR.Data) != 0 {
+		t.Fatalf("rtr parse = %+v", gotRTR)
+	}
+	encodedRTR, err := encodeCANFrame(canFrame{Ctrl: 2, ID: 0x7FF, Flags: canFlagRTR, Len: 8})
+	if err != nil || !bytes.Equal(encodedRTR, rtrWire) {
+		t.Fatalf("rtr encode = %x, err=%v, want %x", encodedRTR, err, rtrWire)
 	}
 }
 
@@ -112,7 +134,7 @@ func TestFormatCandump(t *testing.T) {
 	}{
 		{canFrame{ID: 0x7DF, Data: []byte{0x02, 0x01, 0x0C}}, "vcan0 7DF [3] 02 01 0C"},
 		{canFrame{ID: 0x18DAF110, Flags: canFlagExt, Data: []byte{0x10}}, "vcan0 18DAF110 [1] 10"},
-		{canFrame{ID: 0x123, Flags: canFlagRTR, Data: make([]byte, 8)}, "vcan0 123 [8] 00 00 00 00 00 00 00 00 remote request"},
+		{canFrame{ID: 0x123, Flags: canFlagRTR, Len: 8}, "vcan0 123 [8] remote request"},
 		{canFrame{ID: 0, Data: nil}, "vcan0 0 [0]"},
 	}
 	for i, tc := range cases {
@@ -134,13 +156,17 @@ func TestWireFrameToSocketCAN(t *testing.T) {
 	if raw[4] != 2 || raw[8] != 0x02 || raw[9] != 0x01 || raw[10] != 0 {
 		t.Fatalf("classic layout wrong: %x", raw)
 	}
-	// Classic extended RTR.
-	raw, _, err = wireFrameToSocketCAN(canFrame{ID: 0x18DAF110, Flags: canFlagExt | canFlagRTR}, false)
+	// Classic extended RTR carries its requested DLC in the SocketCAN len
+	// byte, with no payload bytes in the record data area.
+	raw, _, err = wireFrameToSocketCAN(canFrame{ID: 0x18DAF110, Flags: canFlagExt | canFlagRTR, Len: 3}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := binary.LittleEndian.Uint32(raw[0:4]); got != 0x18DAF110|socketCANEFFFlag|socketCANRTRFlag {
 		t.Fatalf("ext/rtr can_id = 0x%08x", got)
+	}
+	if raw[4] != 3 {
+		t.Fatalf("ext/rtr socketcan len = %d, want requested length 3", raw[4])
 	}
 	// FD with BRS, enabled.
 	data := make([]byte, 64)
@@ -174,8 +200,20 @@ func TestSocketCANToWireFrame(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.ID != 0x1234567 || f.Flags != canFlagExt || !bytes.Equal(f.Data, []byte{9, 8, 7}) || f.Ctrl != 0 {
+	if f.ID != 0x1234567 || f.Flags != canFlagExt || f.Len != 3 || !bytes.Equal(f.Data, []byte{9, 8, 7}) || f.Ctrl != 0 {
 		t.Fatalf("classic parse = %+v", f)
+	}
+	// Classic RTR: len byte is the requested length, payload bytes ignored.
+	rawRTR := make([]byte, 16)
+	binary.LittleEndian.PutUint32(rawRTR[0:4], 0x123|socketCANRTRFlag)
+	rawRTR[4] = 8
+	copy(rawRTR[8:], []byte{1, 2, 3, 4, 5, 6, 7, 8})
+	fRTR, err := socketCANToWireFrame(rawRTR, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fRTR.ID != 0x123 || fRTR.Flags != canFlagRTR || fRTR.Len != 8 || len(fRTR.Data) != 0 {
+		t.Fatalf("classic RTR parse = %+v", fRTR)
 	}
 	// Error frames dropped.
 	binary.LittleEndian.PutUint32(raw[0:4], socketCANErrFlag|0x123)
@@ -194,7 +232,7 @@ func TestSocketCANToWireFrame(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.Flags != canFlagFD|canFlagBRS || len(f.Data) != 20 || f.Data[19] != 19 {
+	if f.Flags != canFlagFD|canFlagBRS || f.Len != 20 || len(f.Data) != 20 || f.Data[19] != 19 {
 		t.Fatalf("fd parse = %+v flags=0x%x", f, f.Flags)
 	}
 	if _, err := socketCANToWireFrame(rawFD, false); err == nil {
@@ -207,7 +245,7 @@ func TestSocketCANToWireFrame(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.Flags != 0 || len(f.Data) != 8 {
+	if f.Flags != 0 || f.Len != 8 || len(f.Data) != 8 {
 		t.Fatalf("classic-in-fd-struct parse = %+v", f)
 	}
 	// Bad sizes.
@@ -226,8 +264,32 @@ func TestSocketCANToWireFrame(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.ID != in.ID || out.Flags != in.Flags || !bytes.Equal(out.Data, in.Data) {
+	if out.ID != in.ID || out.Flags != in.Flags || out.Len != len(in.Data) || !bytes.Equal(out.Data, in.Data) {
 		t.Fatalf("socket round-trip = %+v want %+v", out, in)
+	}
+	// RTR round trip preserves requested length without payload bytes.
+	rtrIn := canFrame{Ctrl: 4, ID: 0x123, Flags: canFlagRTR, Len: 8}
+	rtrWire, err := encodeCANFrame(rtrIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtrDecoded, err := decodeCANFrame(rtrWire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rtrDecoded.Len != 8 || len(rtrDecoded.Data) != 0 {
+		t.Fatalf("rtr wire round-trip = %+v", rtrDecoded)
+	}
+	rtrRaw, _, err := wireFrameToSocketCAN(rtrDecoded, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtrOut, err := socketCANToWireFrame(rtrRaw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rtrOut.ID != rtrIn.ID || rtrOut.Flags != canFlagRTR || rtrOut.Len != 8 || len(rtrOut.Data) != 0 {
+		t.Fatalf("rtr socket round-trip = %+v", rtrOut)
 	}
 }
 

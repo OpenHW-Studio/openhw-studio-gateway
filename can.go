@@ -70,7 +70,12 @@ type canFrame struct {
 	Ctrl  uint8
 	ID    uint32
 	Flags uint8
-	Data  []byte
+	// Len is the CAN DLC/requested length carried in the wire len byte. For
+	// data frames it is len(Data); for RTR frames it is the requested length
+	// and Data is empty (the frontend/engine wire format puts no payload
+	// bytes after an RTR header).
+	Len  int
+	Data []byte
 }
 
 func (f canFrame) ext() bool { return f.Flags&canFlagExt != 0 }
@@ -85,34 +90,47 @@ func canIDInRange(id uint32, ext bool) bool {
 	return id <= canStdIDMax
 }
 
-// encodeCANFrame renders the frontend<->gateway wire format. Data length is
-// the len byte; for RTR frames the payload bytes are the requested length
-// (the engine ignores them on injection, mirroring esp32sim_can_receive).
+// encodeCANFrame renders the frontend<->gateway wire format. The len byte
+// is f.Len (falling back to len(f.Data) when Len is unset); for RTR frames
+// no payload bytes follow the header and the len byte is the requested
+// length, matching parseCanWireFrame/buildCanWireFrame in the frontend.
 func encodeCANFrame(f canFrame) ([]byte, error) {
 	if f.Flags&^canFlagMaskKnown != 0 {
 		return nil, fmt.Errorf("can: unknown flag bits 0x%02x", f.Flags&^canFlagMaskKnown)
 	}
-	if len(f.Data) > canMaxFDLen {
-		return nil, fmt.Errorf("can: data length %d exceeds CAN FD maximum %d", len(f.Data), canMaxFDLen)
+	length := f.Len
+	if length == 0 {
+		length = len(f.Data)
 	}
-	if !f.fd() && len(f.Data) > canMaxClassicLen {
-		return nil, fmt.Errorf("can: classic frame data length %d exceeds %d (set FD flag?)", len(f.Data), canMaxClassicLen)
+	if length > canMaxFDLen {
+		return nil, fmt.Errorf("can: data length %d exceeds CAN FD maximum %d", length, canMaxFDLen)
+	}
+	if !f.fd() && length > canMaxClassicLen {
+		return nil, fmt.Errorf("can: classic data length %d exceeds %d (set FD flag?)", length, canMaxClassicLen)
 	}
 	if !canIDInRange(f.ID, f.ext()) {
 		return nil, fmt.Errorf("can: id 0x%x out of range for %s frame", f.ID, map[bool]string{true: "extended", false: "standard"}[f.ext()])
 	}
-	out := make([]byte, canWireHeaderLen+len(f.Data))
+	payload := f.Data
+	if f.rtr() {
+		payload = nil
+	} else if len(payload) != length {
+		return nil, fmt.Errorf("can: data length %d does not match frame length %d", len(payload), length)
+	}
+	out := make([]byte, canWireHeaderLen+len(payload))
 	out[0] = f.Ctrl
 	binary.LittleEndian.PutUint32(out[1:5], f.ID)
 	out[5] = f.Flags
-	out[6] = uint8(len(f.Data))
-	copy(out[canWireHeaderLen:], f.Data)
+	out[6] = uint8(length)
+	copy(out[canWireHeaderLen:], payload)
 	return out, nil
 }
 
-// decodeCANFrame parses and strictly validates one wire message: the len
-// byte must match the bytes actually present, and classic frames must not
-// claim to carry more than 8 bytes.
+// decodeCANFrame parses and strictly validates one wire message. For data
+// frames the len byte must match the payload bytes present, and classic
+// frames must not claim more than 8 bytes. For RTR frames no payload bytes
+// follow the header: the len byte alone is the requested length (frontend
+// parseCanWireFrame/buildCanWireFrame semantics).
 func decodeCANFrame(msg []byte) (canFrame, error) {
 	if len(msg) < canWireHeaderLen {
 		return canFrame{}, fmt.Errorf("can: truncated frame: %d bytes, need at least %d", len(msg), canWireHeaderLen)
@@ -123,6 +141,7 @@ func decodeCANFrame(msg []byte) (canFrame, error) {
 		Flags: msg[5],
 	}
 	length := int(msg[6])
+	f.Len = length
 	if f.Flags&^canFlagMaskKnown != 0 {
 		return canFrame{}, fmt.Errorf("can: unknown flag bits 0x%02x", f.Flags&^canFlagMaskKnown)
 	}
@@ -132,13 +151,19 @@ func decodeCANFrame(msg []byte) (canFrame, error) {
 	if !f.fd() && length > canMaxClassicLen {
 		return canFrame{}, fmt.Errorf("can: classic frame data length %d exceeds %d (FD flag clear)", length, canMaxClassicLen)
 	}
-	if len(msg)-canWireHeaderLen != length {
+	present := length
+	if f.rtr() {
+		present = 0
+	}
+	if len(msg)-canWireHeaderLen != present {
 		return canFrame{}, fmt.Errorf("can: len byte %d does not match %d payload bytes present", length, len(msg)-canWireHeaderLen)
 	}
 	if !canIDInRange(f.ID, f.ext()) {
 		return canFrame{}, fmt.Errorf("can: id 0x%x out of range for %s frame", f.ID, map[bool]string{true: "extended", false: "standard"}[f.ext()])
 	}
-	f.Data = append([]byte(nil), msg[canWireHeaderLen:]...)
+	if !f.rtr() {
+		f.Data = append([]byte(nil), msg[canWireHeaderLen:]...)
+	}
 	return f, nil
 }
 
@@ -149,8 +174,12 @@ func formatCandump(iface string, f canFrame) string {
 	if f.ext() {
 		id = fmt.Sprintf("%08X", f.ID)
 	}
+	length := f.Len
+	if length == 0 {
+		length = len(f.Data)
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s %s [%d]", iface, id, len(f.Data))
+	fmt.Fprintf(&b, "%s %s [%d]", iface, id, length)
 	for _, d := range f.Data {
 		fmt.Fprintf(&b, " %02X", d)
 	}
@@ -172,30 +201,38 @@ func wireFrameToSocketCAN(f canFrame, fdEnabled bool) (raw []byte, isFD bool, er
 	if f.rtr() {
 		canID |= socketCANRTRFlag
 	}
+	length := f.Len
+	if length == 0 {
+		length = len(f.Data)
+	}
 	if f.fd() {
 		if !fdEnabled {
 			return nil, true, fmt.Errorf("can: CAN FD frame dropped: CAN_RAW_FD_FRAMES not enabled on this socket/kernel")
 		}
-		if len(f.Data) > canMaxFDLen {
-			return nil, true, fmt.Errorf("can: FD data length %d exceeds %d", len(f.Data), canMaxFDLen)
+		if length > canMaxFDLen {
+			return nil, true, fmt.Errorf("can: FD data length %d exceeds %d", length, canMaxFDLen)
 		}
 		raw = make([]byte, socketCANFdFrameLen)
 		binary.LittleEndian.PutUint32(raw[0:4], canID)
-		raw[4] = uint8(len(f.Data))
+		raw[4] = uint8(length)
 		raw[5] = canFDFlagFDF
 		if f.brs() {
 			raw[5] |= canFDFlagBRS
 		}
-		copy(raw[socketCANFrameHdrLen:], f.Data)
+		if !f.rtr() {
+			copy(raw[socketCANFrameHdrLen:], f.Data)
+		}
 		return raw, true, nil
 	}
-	if len(f.Data) > canMaxClassicLen {
-		return nil, false, fmt.Errorf("can: classic data length %d exceeds %d", len(f.Data), canMaxClassicLen)
+	if length > canMaxClassicLen {
+		return nil, false, fmt.Errorf("can: classic data length %d exceeds %d", length, canMaxClassicLen)
 	}
 	raw = make([]byte, socketCANFrameLen)
 	binary.LittleEndian.PutUint32(raw[0:4], canID)
-	raw[4] = uint8(len(f.Data))
-	copy(raw[socketCANFrameHdrLen:], f.Data)
+	raw[4] = uint8(length)
+	if !f.rtr() {
+		copy(raw[socketCANFrameHdrLen:], f.Data)
+	}
 	return raw, false, nil
 }
 
@@ -228,7 +265,10 @@ func socketCANToWireFrame(raw []byte, fdEnabled bool) (canFrame, error) {
 		if !f.ext() {
 			f.ID &= canStdIDMax
 		}
-		f.Data = append([]byte(nil), raw[socketCANFrameHdrLen:socketCANFrameHdrLen+length]...)
+		f.Len = length
+		if !f.rtr() {
+			f.Data = append([]byte(nil), raw[socketCANFrameHdrLen:socketCANFrameHdrLen+length]...)
+		}
 		return f, nil
 	case socketCANFdFrameLen:
 		canID := binary.LittleEndian.Uint32(raw[0:4])
@@ -262,7 +302,10 @@ func socketCANToWireFrame(raw []byte, fdEnabled bool) (canFrame, error) {
 		if !f.ext() {
 			f.ID &= canStdIDMax
 		}
-		f.Data = append([]byte(nil), raw[socketCANFrameHdrLen:socketCANFrameHdrLen+length]...)
+		f.Len = length
+		if !f.rtr() {
+			f.Data = append([]byte(nil), raw[socketCANFrameHdrLen:socketCANFrameHdrLen+length]...)
+		}
 		return f, nil
 	default:
 		return f, fmt.Errorf("can: unexpected SocketCAN record size %d (want %d or %d)", len(raw), socketCANFrameLen, socketCANFdFrameLen)
