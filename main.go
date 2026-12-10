@@ -190,6 +190,14 @@ func main() {
 
 	http.HandleFunc("/api/ble-gateway", handleBLEGateway)
 	http.HandleFunc("/api/thread-gateway", handleThreadGateway)
+	http.HandleFunc("/api/can-gateway", handleCANGateway)
+	http.HandleFunc("/api/radius-gateway", handleRadiusGateway)
+
+	// Optional SocketCAN bridge for the CAN rooms (CAN_IFACE env, e.g.
+	// vcan0). Unset or unavailable means room-only; never fatal.
+	if iface := canIfaceFromEnv(); iface != "" {
+		globalCANBridge = startSocketCANBridge(iface)
+	}
 
 	fmt.Printf("[Network Gateway] Server running on ws://%s/api/network-gateway\n", listenAddr)
 

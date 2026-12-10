@@ -57,6 +57,8 @@ All boards connect to the same gateway instance:
 | Wi-Fi / Ethernet L2 Hub | `ws://127.0.0.1:5030/api/network-gateway` | Shared L2 Ethernet/Wi-Fi rooms (`?sessionId=<room>`), DHCP, DNS, TCP/UDP port forwards, gVisor virtual network, ESP-NOW, IPv6/NAT64 |
 | BLE HCI Bridge | `ws://127.0.0.1:5030/api/ble-gateway` | Relays H4 HCI packets to/from an external host Bumble controller (`127.0.0.1:9544`) |
 | Thread (802.15.4) | `ws://127.0.0.1:5030/api/thread-gateway` | Shared virtual Thread radio room |
+| CAN (TWAI) | `ws://127.0.0.1:5030/api/can-gateway?sessionId=<room>` | Dumb room broadcast of CAN frames (emulator↔emulator), optionally bridged to a host SocketCAN interface (`CAN_IFACE`). Wire per binary message: `[ctrl u8][id u32 LE][flags u8][len u8][data]`; flags `1`=EXT, `2`=RTR, `4`=FD, `8`=BRS |
+| RADIUS (enterprise Wi-Fi) | `ws://127.0.0.1:5030/api/radius-gateway?sessionId=<room>&secret=<shared>` | Speaks RADIUS upstream for the engine's EAP pass-through. Frontend→gateway: one raw EAP packet per binary message. Gateway→frontend: raw EAP packets (Access-Challenge relayed verbatim; on Access-Accept the EAP if present, else a synthesized EAP-Success), then a key frame `0x01‖PMK(32)` or `0x01‖MSK(64)` |
 
 ### Connecting from OpenHW Studio & CLIs
 - **OpenHW Studio Web UI:** Set the gateway URL to `ws://127.0.0.1:5030/api/network-gateway` (or `GATEWAY_PORT=5099` if running on port `5099` alongside another service).
@@ -75,6 +77,10 @@ All boards connect to the same gateway instance:
 | `TLS_PORT` / `--tls-port` | *(off)* | Optional additive HTTPS/WSS port (e.g. `5031`) |
 | `TLS_CERT` / `--tls-cert` | *(empty)* | Path to PEM TLS certificate for the WSS listener |
 | `TLS_KEY` / `--tls-key` | *(empty)* | Path to PEM TLS private key for the WSS listener |
+| `CAN_IFACE` | *(unset: room-only)* | Linux SocketCAN interface to bridge CAN rooms to (e.g. `vcan0`); a missing interface logs a warning and the gateway continues room-only. CAN FD is enabled where the kernel accepts `CAN_RAW_FD_FRAMES`, otherwise FD frames are dropped with a log |
+| `CAN_LOG` | *(off)* | Set `CAN_LOG=1` to log CAN frames in candump notation (e.g. `vcan0 7DF [8] 02 01 0C ...`) |
+| `RADIUS_ADDR` | `127.0.0.1:1812` | Upstream RADIUS server for `/api/radius-gateway` |
+| `RADIUS_SECRET` | *(see below)* | Shared secret for the RADIUS server; the `?secret=` query value on `/api/radius-gateway` overrides it, and the local-development default `testingsecret` applies (with a warning) when neither is set |
 
 ### Example: Running with Custom Port & TLS
 ```bash
@@ -102,6 +108,9 @@ GATEWAY_PORT=5099 ./openhw-gw --tls-port 5100 --tls-cert cert.pem --tls-key key.
 | Additive TLS/WSS listener (`--tls-port`) | Yes | Yes | Yes |
 | BLE HCI `/api/ble-gateway` (probing `:9544`) | Yes | Yes | Yes |
 | Thread `/api/thread-gateway` | Yes | Yes | Yes |
+| CAN `/api/can-gateway` rooms | Yes | Yes | Yes |
+| SocketCAN bridge (`CAN_IFACE`, Linux) | Yes | Yes | Yes |
+| Enterprise Wi-Fi RADIUS `/api/radius-gateway` | Yes | Yes | Yes |
 | TAP bridge mode (`bridge.go`) | Yes | Yes | Yes |
 
 ---
@@ -113,6 +122,8 @@ GATEWAY_PORT=5099 ./openhw-gw --tls-port 5100 --tls-cert cert.pem --tls-key key.
 - `vsta.go`: Virtual Soft-AP station simulation.
 - `ipv6.go`, `icmpv6.go`, `nat64.go`, `dnsdebug.go`: Dual-realm IPv6 (ESP32 `fd00::1` + Pico `fe80::1`/`fd00:4::1`), NDP/RDNSS, and NAT64/DNS64 (`64:ff9b::/96`).
 - `ble_thread.go`: `/api/ble-gateway` (pre-dial probe on `127.0.0.1:9544` before spawning Bumble controller) and `/api/thread-gateway`.
+- `can.go`, `can_linux.go`, `can_other.go`: `/api/can-gateway` CAN rooms (wire codec, candump logging), the Linux SocketCAN bridge (`CAN_IFACE`), and its non-Linux stub.
+- `radius.go`: `/api/radius-gateway`, the RADIUS client (RFC 2865/2869/2548) that proxies the engine's enterprise EAP pass-through and delivers PMK/MSK.
 - `bridge.go`: Host TAP interface bridging.
 
 ---
