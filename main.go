@@ -34,6 +34,10 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
+// isolatedSeq sequences isolated (sbc-) rooms for their DHCP pool offsets;
+// only touched under roomsMutex in the room-creation path below.
+var isolatedSeq int
+
 func main() {
 	parseFlags()
 
@@ -89,7 +93,7 @@ func main() {
 			var currentVN *virtualnetwork.VirtualNetwork
 
 			cfg := createConfig()
-			if !isPublicMode() {
+			if !isPublicMode() && !isIsolatedSession(sessionId) {
 				globalVNMutex.RLock()
 				haveGlobal := globalVN != nil
 				globalVNMutex.RUnlock()
@@ -135,6 +139,14 @@ func main() {
 				Cancel:    cancel,
 				NextIP:    2,
 				MacToIP:   make(map[string]net.IP),
+				Isolated:  isPublicMode() || isIsolatedSession(sessionId),
+			}
+			if isIsolatedSession(sessionId) && !isPublicMode() {
+				// Distinct first-lease octet per isolated room (.2, .18, …)
+				// so concurrent sbc- guests hold distinct leases.
+				room.NextIP = isolatedPoolStart(isolatedSeq)
+				isolatedSeq++
+				fmt.Printf("[Network Gateway] Isolated sbc- room %s: own VN, DHCP pool from 192.168.4.%d\n", sessionId, room.NextIP)
 			}
 			rooms[sessionId] = room
 

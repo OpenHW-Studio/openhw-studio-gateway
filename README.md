@@ -87,6 +87,20 @@ All boards connect to the same gateway instance:
 GATEWAY_PORT=5099 ./openhw-gw --tls-port 5100 --tls-cert cert.pem --tls-key key.pem
 ```
 
+### Isolated sbc-emu rooms (`sbc-…` sessions)
+
+Sessions whose `sessionId` starts with `sbc-` (the sbc-emu native
+`--net gateway` bridge and browser runners) are **isolated rooms** even
+in local mode: each gets its own gVisor VN and its own DHCP pool slot
+(first leases stride by 16 per room: 192.168.4.2, .18, .34, …, wrapping
+after 15 rooms), and no host `PORT_FORWARD` listeners are created for
+them. This matters because the shared local-mode VN would otherwise put
+every room on one L2 segment inside gVisor — guests in different rooms
+could ARP and ping each other. Egress policy is the usual one (outbound
+TCP/UDP/ICMP via gVisor NAT, DNS at 192.168.4.1); there is no inbound
+exposure by default. DHCP leases are released (and logged) when the
+owning client disconnects. Guest frames over 16 KiB are dropped.
+
 ### TAP Bridge Mode (Optional)
 - **Linux:** Requires `CAP_NET_ADMIN` or `sudo` to create a TAP interface.
 - **Windows:** Requires the OpenVPN TAP-Windows6 driver.

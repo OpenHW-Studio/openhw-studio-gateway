@@ -104,7 +104,7 @@ func handleDHCP(msg []byte, packet gopacket.Packet, client *Client, room *Room) 
 	gatewayMode := os.Getenv("GATEWAY_MODE")
 	var assignedIP net.IP
 
-	if gatewayMode == "public" {
+	if gatewayMode == "public" || (room != nil && room.Isolated) {
 		room.Lock()
 		ip, exists := room.MacToIP[macString]
 		if !exists {

@@ -56,6 +56,12 @@ import (
 // See room.APOwner / room.ClaimAPOwner and the ARP block in handleClient.
 var gatewayIP = net.IPv4(192, 168, 4, 1)
 
+// maxGuestFrameBytes caps one guest WebSocket binary message. Real guest
+// Ethernet frames are <= ~1514 bytes (MTU 1500) and 802.11 medium frames
+// only slightly larger; 16 KiB is a generous ceiling that stops a broken
+// or hostile client from making the hub buffer unbounded frames.
+const maxGuestFrameBytes = 16384
+
 // ClaimAPOwner records that `client` owns the gateway address (a guest
 // soft AP). The room then stops answering ARP requests for .1 so the AP
 // itself answers them. A change of owner resets the learned owner MAC
@@ -288,6 +294,10 @@ func handleClient(client *Client, room *Room) {
 		}
 
 		if messageType == websocket.BinaryMessage {
+			if len(msg) > maxGuestFrameBytes {
+				fmt.Printf("[Room %s] Dropping oversized guest frame (%d bytes > %d cap)\n", room.SessionId, len(msg), maxGuestFrameBytes)
+				continue
+			}
 			// (1) Virtual Soft-AP stations FIRST (ESP32 path): EPWF-marked
 			// worker-tap 802.11 medium frames + raw py-vsta mgmt frames
 			// must never reach the Ethernet log/parse below (their bytes
@@ -305,6 +315,14 @@ func handleClient(client *Client, room *Room) {
 				src := msg[6:12]
 				ethType := binary.BigEndian.Uint16(msg[12:14])
 				fmt.Printf("[%s] [ESP32 -> Hub] >> Eth Frame (dst=%x, src=%x, type=0x%04x, len=%d)\n", time.Now().Format("15:04:05.000"), dst, src, ethType, len(msg))
+				// Learn this client's guest MAC(s) so its DHCP lease can be
+				// released on disconnect (releaseLeasesForClient). Only
+				// real Ethernet ethertypes: ESP-NOW/raw frames carry no
+				// Ethernet header to learn from.
+				switch ethType {
+				case 0x0800, 0x0806, 0x86DD:
+					client.learnMAC(src)
+				}
 			}
 			logDNSFrame("guest->gw", msg)
 

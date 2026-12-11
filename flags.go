@@ -15,6 +15,7 @@ package main
 import (
 	"flag"
 	"os"
+	"strings"
 )
 
 const defaultPort = "5030"
@@ -28,6 +29,37 @@ func gatewayPort() string {
 
 func isPublicMode() bool {
 	return os.Getenv("GATEWAY_MODE") == "public"
+}
+
+// Session rooms whose name starts with this prefix (the sbc-emu native and
+// browser bridges: `sbc-<pid>-<nonce>`, `sbc-rp4b-…`) are ISOLATED rooms
+// even in local mode: each gets its own gVisor VN and its own DHCP pool
+// (see main.go room creation and useRoomDHCPPool in dhcp.go). Sharing the
+// global VN across rooms would put every local-mode room on one L2
+// segment inside gVisor — guests in different rooms could ARP and ping
+// each other, which the sbc-emu bridge (untrusted Linux guests with real
+// internet egress) must not allow. Other boards' rooms are unchanged.
+const isolatedSessionPrefix = "sbc-"
+
+func isIsolatedSession(sessionID string) bool {
+	return strings.HasPrefix(sessionID, isolatedSessionPrefix)
+}
+
+// useRoomDHCPPool reports whether DHCP should lease from the room's own
+// pool (public mode, or an isolated sbc- room) instead of the shared pool.
+func useRoomDHCPPool(room *Room) bool {
+	return isPublicMode() || (room != nil && room.Isolated)
+}
+
+// isolatedPoolStart is the first pool-offer octet for the seq-th isolated
+// sbc- room (roomsMutex-serialised sequence in main.go): stride 16 gives
+// concurrent isolated guests distinct lease addresses (.2, .18, .34, …,
+// wrapping after 15 rooms) while each room keeps its own VN/segment.
+func isolatedPoolStart(seq int) byte {
+	if seq < 0 {
+		seq = 0
+	}
+	return byte(2 + 16*(seq%15))
 }
 
 var (

@@ -32,6 +32,72 @@ import (
 type Client struct {
 	Conn       *websocket.Conn
 	WriteMutex sync.Mutex
+	// seenMACs are the Ethernet source MACs learned from this client's
+	// frames (its own guest NIC, plus any station MACs relayed over an AP
+	// owner's socket). The DHCP leases for these MACs are released when
+	// the client disconnects (see releaseLeasesForClient).
+	seenMu   sync.Mutex
+	seenMACs map[string]net.HardwareAddr
+}
+
+func (c *Client) learnMAC(mac []byte) {
+	if c == nil || len(mac) != 6 {
+		return
+	}
+	c.seenMu.Lock()
+	defer c.seenMu.Unlock()
+	if c.seenMACs == nil {
+		c.seenMACs = make(map[string]net.HardwareAddr)
+	}
+	s := net.HardwareAddr(mac).String()
+	if _, ok := c.seenMACs[s]; !ok && len(c.seenMACs) < 64 {
+		c.seenMACs[s] = net.HardwareAddr(append([]byte(nil), mac...))
+	}
+}
+
+func (c *Client) learnedMACs() []net.HardwareAddr {
+	if c == nil {
+		return nil
+	}
+	c.seenMu.Lock()
+	defer c.seenMu.Unlock()
+	out := make([]net.HardwareAddr, 0, len(c.seenMACs))
+	for _, m := range c.seenMACs {
+		out = append(out, m)
+	}
+	return out
+}
+
+// releaseLeasesForClient drops every DHCP lease this client learned MACs
+// for — from the room pool (public mode) and from the shared global pool
+// (local mode) — logging each release. Pool addresses are handed out
+// monotonically (wrapping at .250), so a released address is not reused
+// until the pool wraps. Returns one description per released lease.
+func releaseLeasesForClient(room *Room, client *Client) []string {
+	var released []string
+	macs := client.learnedMACs()
+	if room != nil {
+		room.Lock()
+		for _, mac := range macs {
+			if ip, ok := room.MacToIP[mac.String()]; ok {
+				delete(room.MacToIP, mac.String())
+				released = append(released, fmt.Sprintf("%s=%s (room %s pool)", mac, ip, room.SessionId))
+			}
+		}
+		room.Unlock()
+	}
+	dhcpMutex.Lock()
+	for _, mac := range macs {
+		if ip, ok := globalMacToIP[mac.String()]; ok {
+			delete(globalMacToIP, mac.String())
+			released = append(released, fmt.Sprintf("%s=%s (shared pool)", mac, ip))
+		}
+	}
+	dhcpMutex.Unlock()
+	for _, r := range released {
+		fmt.Printf("[DHCP] Lease released on disconnect: %s\n", r)
+	}
+	return released
 }
 
 // Room is one L2 hub segment: a set of board connections sharing a gVisor
@@ -47,6 +113,10 @@ type Room struct {
 	NextIP    byte
 	MacToIP   map[string]net.IP
 	NAT64     *Nat64Engine
+	// Isolated is true for per-room-VN rooms outside public mode (sbc-
+	// sessions, see flags.go): own gVisor VN, own DHCP pool, no shared-L2
+	// reachability to any other room.
+	Isolated bool
 
 	// apOwner is the board that CLAIMS the gateway address (192.168.4.1)
 	// for itself — a guest soft AP (Pico W `WiFi.beginAP()` hardcodes the
@@ -196,6 +266,10 @@ func removeClient(client *Client, room *Room) {
 		room.apOwnerMACs = nil
 	}
 	room.Unlock()
+	// Release this client's DHCP leases (both pools; only one holds any
+	// given lease depending on mode) so the addresses return to the pool
+	// and a reconnecting guest is leased afresh.
+	releaseLeasesForClient(room, client)
 	fmt.Println("[Network Gateway] Client disconnected.")
 
 	if isEmpty {
