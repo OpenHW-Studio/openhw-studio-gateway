@@ -1157,3 +1157,318 @@ func TestSendTCPSegSplitsOversizedPayloadForIPv6MTU(t *testing.T) {
 	}
 	assertSegmentsWithinMTU(t, segs, 1000, 1440)
 }
+
+// --- NAT64 UDP / DNS64 IPv6 MTU regressions (round 6) ---
+//
+// Round 5 capped TCP at MSS 1440 but left non-TCP synthetic replies
+// able to exceed the advertised 1500-byte IPv6 MTU: the generic UDP
+// upstream read into a 2048-byte buffer and emitted the translation
+// verbatim (a 1800-byte host datagram becomes a 1848-byte IPv6 packet),
+// and DNS64 packed answers of unbounded size. On a Pi 3B guest the
+// smsc95xx driver batch-drops any RX frame over ETH_FRAME_LEN+12
+// (1530 B Ethernet) plus the rest of its turbo URB batch, so one
+// oversized UDP reply wedges more than itself.
+//
+// Policy chosen (see sendUDPToGuest in nat64.go): IPv6 fragmentation
+// at the owning (NAT64 UDP) layer. A translated datagram over the
+// 1500-byte IP MTU is emitted as RFC 8200 fragments, each <=1500 B IP
+// (<=1514 B Ethernet, smsc95xx-safe), reassembling byte-identical in
+// the guest stack (Linux reassembles; a guest that sent the query
+// <=MTU can still legitimately receive a larger reply, e.g. DNS).
+// DNS64 replies take the same path rather than TC truncation: this
+// gateway has no TCP DNS64 service for the guest ULA resolver (only
+// UDP/53 to the ULA is claimed in handleNAT64; TCP to the ULA falls
+// through to the IPv4-only VN), so a TC retry would strand the guest
+// whereas IP fragmentation is transparent. Ping replies are bounded
+// by construction (the host/IP layer mirrors the guest's own echo
+// data, which arrived <=MTU) and are guarded by a drop-if-oversize
+// assert in pingUpstreamLoop instead of fragmentation.
+//
+// The tests below assert, on the wire the guest sees: every emitted
+// frame <=1514 B Ethernet / <=1500 B IP, fragments share one
+// identification with 8-byte-aligned non-final chunks, and the
+// reassembled UDP payload is byte-identical to the host datagram.
+
+// startUDPBigReplyServer replies to any datagram with a fixed-size
+// pattern reply (size = len(reply)), independent of the request.
+func startUDPBigReplyServer(t *testing.T, reply []byte) (*net.UDPAddr, func()) {
+	t.Helper()
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			_, addr, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			pc.WriteToUDP(reply, addr)
+		}
+	}()
+	return pc.LocalAddr().(*net.UDPAddr), func() { pc.Close() }
+}
+
+type reassembledUDP struct {
+	upper     []byte // UDP header + payload, reassembled (or the single datagram)
+	ipLens    []int  // IP total length of every emitted packet
+	frames    int    // emitted Ethernet frames for this datagram
+	fragments int    // 0 if unfragmented, else the fragment count
+}
+
+// readUDPReplyMTU reads frames from the guest WS until one UDP
+// datagram (sport/dport) is complete, reassembling IPv6 fragments
+// test-side. It fails the test on any frame over the 1500-byte IP
+// MTU, on misaligned fragments, or on a bad reassembled checksum.
+func readUDPReplyMTU(t *testing.T, c *websocket.Conn, wantSport, wantDport uint16, wantSrc, wantDst net.IP, timeout time.Duration) reassembledUDP {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var buf []byte
+	total := -1
+	var fragID uint32
+	var out reassembledUDP
+	for time.Now().Before(deadline) {
+		f := wsRead(t, c, time.Until(deadline))
+		if f == nil {
+			t.Fatal("no UDP reply frame")
+		}
+		if len(f) < 14+40 {
+			continue
+		}
+		ipLen := 40 + int(binary.BigEndian.Uint16(f[18:20]))
+		if ipLen > 1500 || len(f) > 1514 {
+			t.Fatalf("oversized frame toward guest: Ethernet %d B, IP %d B (MTU 1500/1514); smsc95xx batch-drop pattern", len(f), ipLen)
+		}
+		if f[12] != 0x86 || f[13] != 0xDD || f[14]>>4 != 6 {
+			continue
+		}
+		ip := f[14:]
+		if !net.IP(ip[8:24]).Equal(wantSrc) || !net.IP(ip[24:40]).Equal(wantDst) {
+			continue
+		}
+		plen := int(binary.BigEndian.Uint16(ip[4:6]))
+		if 40+plen != ipLen || len(ip) < 40+plen {
+			continue
+		}
+		payload := ip[40 : 40+plen]
+		out.ipLens = append(out.ipLens, ipLen)
+		out.frames++
+		switch ip[6] {
+		case 17: // unfragmented UDP
+			out.upper = append([]byte{}, payload...)
+			out.fragments = 0
+		case 44: // IPv6 Fragment header
+			if len(payload) < 8 {
+				t.Fatalf("short fragment header (%d B)", len(payload))
+			}
+			if payload[0] != 17 {
+				t.Fatalf("fragment next-header = %d, want 17 (UDP)", payload[0])
+			}
+			fv := binary.BigEndian.Uint16(payload[2:4])
+			off := int(fv>>3) * 8
+			more := fv&1 == 1
+			id := binary.BigEndian.Uint32(payload[4:8])
+			if out.fragments == 0 && total < 0 {
+				fragID = id
+			}
+			if id != fragID {
+				t.Fatalf("fragment identification changed mid-datagram: %#x != %#x", id, fragID)
+			}
+			chunk := payload[8:]
+			if more && len(chunk)%8 != 0 {
+				t.Fatalf("non-final fragment chunk %d B not a multiple of 8", len(chunk))
+			}
+			if end := off + len(chunk); end > len(buf) {
+				nb := make([]byte, end)
+				copy(nb, buf)
+				buf = nb
+			}
+			copy(buf[off:], chunk)
+			out.fragments++
+			if !more {
+				total = off + len(chunk)
+			}
+			if total < 0 || len(buf) < total {
+				continue
+			}
+			out.upper = buf[:total]
+		default:
+			continue
+		}
+		if len(out.upper) < 8 {
+			t.Fatalf("short UDP datagram (%d B)", len(out.upper))
+		}
+		// Checksum is computed over the reassembled upper-layer payload.
+		if ip6UpperSum(ip[8:24], ip[24:40], 17, out.upper) != 0 {
+			t.Fatal("bad reassembled UDP checksum")
+		}
+		if binary.BigEndian.Uint16(out.upper[0:2]) != wantSport || binary.BigEndian.Uint16(out.upper[2:4]) != wantDport {
+			continue // some other datagram; keep reading (upper reset below by next frames)
+		}
+		return out
+	}
+	t.Fatalf("timeout: no complete UDP reply (fragments=%d)", out.fragments)
+	return out
+}
+
+// TestNAT64UDPReplyNeverExceedsIPv6MTU: an 1800-byte host UDP reply
+// (over the 1452-byte unfragmented data cap) must reach the guest
+// only as <=1500-byte-IP fragments reassembling byte-identical.
+func TestNAT64UDPReplyNeverExceedsIPv6MTU(t *testing.T) {
+	url, _, cleanup := withNAT64Server(t)
+	defer cleanup()
+	want := patternBytes(1800, 7)
+	uaddr, stopSrv := startUDPBigReplyServer(t, want)
+	defer stopSrv()
+
+	c := wsDial(t, url)
+	defer c.Close()
+
+	dgram := mkUDPseg(t, n6ULA, n6WKP, 50011, uint16(uaddr.Port), []byte("give-me-1800"))
+	if err := c.WriteMessage(websocket.BinaryMessage, dgram); err != nil {
+		t.Fatal(err)
+	}
+	got := readUDPReplyMTU(t, c, uint16(uaddr.Port), 50011, n6WKP, n6ULA, 10*time.Second)
+	if got.fragments != 2 {
+		t.Fatalf("want 2 fragments for 1808 B UDP over 1500 MTU, got %d (frames=%d ipLens=%v)", got.fragments, got.frames, got.ipLens)
+	}
+	if len(got.upper) != 8+1800 {
+		t.Fatalf("reassembled UDP = %d B, want %d", len(got.upper), 8+1800)
+	}
+	if !bytes.Equal(got.upper[8:], want) {
+		t.Fatalf("reassembled payload differs from host datagram (first diff at %d)", func() int {
+			for i := range want {
+				if got.upper[8+i] != want[i] {
+					return i
+				}
+			}
+			return -1
+		}())
+	}
+}
+
+// TestNAT64UDPExactMTUReplyStaysSingleDatagram: a reply whose IPv6
+// IP length is exactly 1500 (1452 B data + 8 B UDP + 40 B IPv6) must
+// stay one unfragmented datagram — fragmentation only above the cap.
+func TestNAT64UDPExactMTUReplyStaysSingleDatagram(t *testing.T) {
+	url, _, cleanup := withNAT64Server(t)
+	defer cleanup()
+	want := patternBytes(1452, 3)
+	uaddr, stopSrv := startUDPBigReplyServer(t, want)
+	defer stopSrv()
+
+	c := wsDial(t, url)
+	defer c.Close()
+
+	dgram := mkUDPseg(t, n6ULA, n6WKP, 50012, uint16(uaddr.Port), []byte("give-me-1452"))
+	if err := c.WriteMessage(websocket.BinaryMessage, dgram); err != nil {
+		t.Fatal(err)
+	}
+	got := readUDPReplyMTU(t, c, uint16(uaddr.Port), 50012, n6WKP, n6ULA, 10*time.Second)
+	if got.fragments != 0 || got.frames != 1 {
+		t.Fatalf("exact-MTU reply fragmented/split: fragments=%d frames=%d ipLens=%v", got.fragments, got.frames, got.ipLens)
+	}
+	if got.ipLens[0] != 1500 {
+		t.Fatalf("IP len = %d, want exactly 1500", got.ipLens[0])
+	}
+	if !bytes.Equal(got.upper[8:], want) {
+		t.Fatalf("payload corrupted (%d B)", len(got.upper))
+	}
+}
+
+// startFakeDNSBig serves name "big.test." with nA A records, so the
+// DNS64-synthesized AAAA answer packs well past the 1452-byte UDP
+// data cap that fits the 1500-byte link MTU unfragmented.
+func startFakeDNSBig(t *testing.T, nA int) (string, func()) {
+	t.Helper()
+	mux := dns.NewServeMux()
+	mux.HandleFunc("big.test.", func(w dns.ResponseWriter, r *dns.Msg) {
+		// Answer A records for any qtype (like the a-only fixture): the
+		// AAAA exchange then succeeds with no AAAA RRtype, so DNS64
+		// falls back to its A exchange and synthesizes — no silent-drop
+		// upstream timeout in between.
+		m := new(dns.Msg)
+		m.SetReply(r)
+		for i := 0; i < nA; i++ {
+			m.Answer = append(m.Answer, &dns.A{
+				Hdr: dns.RR_Header{Name: "big.test.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
+				A:   net.IPv4(192, 0, 2, byte(i+1)).To4(),
+			})
+		}
+		w.WriteMsg(m)
+	})
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &dns.Server{PacketConn: pc, Handler: mux}
+	go srv.ActivateAndServe()
+	return pc.LocalAddr().String(), func() {
+		testDNSServer = ""
+		srv.Shutdown()
+	}
+}
+
+// TestDNS64OversizedAnswerNeverExceedsIPv6MTU: a DNS64-synthesized
+// answer packing past the link MTU must reach the guest only as
+// <=1500-byte-IP fragments reassembling to the complete DNS message
+// (all synthesized answers, guest TXID, no TC truncation — see the
+// policy comment above: no TCP DNS64 path exists for a TC retry).
+func TestDNS64OversizedAnswerNeverExceedsIPv6MTU(t *testing.T) {
+	url, _, cleanup := withNAT64Server(t)
+	defer cleanup()
+	addr, stopDNS := startFakeDNSBig(t, 80)
+	defer stopDNS()
+	testDNSServer = addr
+	defer func() { testDNSServer = "" }()
+
+	c := wsDial(t, url)
+	defer c.Close()
+
+	qm := new(dns.Msg)
+	qm.SetQuestion("big.test.", dns.TypeAAAA)
+	// EDNS0 4096 (as a modern stub sends): without it the upstream
+	// exchange truncates at 512/TC and miekg retries over TCP, so the
+	// synthesized answer would never be built. With it the upstream
+	// A answer arrives whole and DNS64 synthesizes >MTU bytes.
+	qm.SetEdns0(4096, false)
+	qm.Id = 0x530B
+	qb, err := qm.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteMessage(websocket.BinaryMessage, mkUDPseg(t, n6ULA, gwULA, 53011, 53, qb)); err != nil {
+		t.Fatal(err)
+	}
+	got := readUDPReplyMTU(t, c, 53, 53011, gwULA, n6ULA, 10*time.Second)
+	if got.fragments < 1 {
+		t.Fatalf("oversized DNS64 answer was not fragmented (frames=%d ipLens=%v) — packed answer must exceed one MTU", got.frames, got.ipLens)
+	}
+	m := new(dns.Msg)
+	if err := m.Unpack(got.upper[8:]); err != nil {
+		t.Fatalf("reassembled DNS64 answer does not unpack: %v", err)
+	}
+	if m.Truncated {
+		t.Fatalf("DNS64 answer TC-truncated; policy is IP fragmentation (no TCP DNS64 retry path)")
+	}
+	if len(m.Answer) != 80 {
+		t.Fatalf("want 80 synthesized AAAA answers after reassembly, got %d", len(m.Answer))
+	}
+	if m.Id != 0x530B {
+		t.Fatalf("guest TXID not restored on fragmented DNS64 reply: got %#x", m.Id)
+	}
+	if len(m.Question) != 1 || m.Question[0].Name != "big.test." || m.Question[0].Qtype != dns.TypeAAAA {
+		t.Fatalf("bad DNS64 question: %v", m.Question)
+	}
+	for i, rr := range m.Answer {
+		a, ok := rr.(*dns.AAAA)
+		if !ok {
+			t.Fatalf("answer %d not AAAA: %T", i, rr)
+		}
+		want := append(append([]byte{}, nat64Prefix[:12]...), 192, 0, 2, byte(i+1))
+		if !a.AAAA.Equal(net.IP(want)) {
+			t.Fatalf("answer %d = %v, want synthesized %v", i, a.AAAA, net.IP(want))
+		}
+	}
+}
