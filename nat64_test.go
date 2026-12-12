@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -76,6 +78,47 @@ type tcpSeg struct {
 	payload []byte
 	src     net.IP
 	dst     net.IP
+	// frameLen is the full Ethernet frame length the guest NIC sees
+	// (14-byte header + IP packet); ipLen is the IP total length.
+	frameLen int
+	ipLen    int
+	mss      uint16
+	hasMSS   bool
+}
+
+// testMSSOption parses the TCP MSS option from a segment's header
+// independently of the gateway code (wire-format check).
+func testMSSOption(th []byte) (uint16, bool) {
+	if len(th) < 20 {
+		return 0, false
+	}
+	doff := int(th[12]>>4) * 4
+	if doff < 20 || doff > len(th) {
+		return 0, false
+	}
+	opts := th[20:doff]
+	for i := 0; i < len(opts); {
+		kind := opts[i]
+		if kind == 0 {
+			break
+		}
+		if kind == 1 {
+			i++
+			continue
+		}
+		if i+1 >= len(opts) {
+			break
+		}
+		l := int(opts[i+1])
+		if l < 2 || i+l > len(opts) {
+			break
+		}
+		if kind == 2 && l >= 4 {
+			return binary.BigEndian.Uint16(opts[i+2 : i+4]), true
+		}
+		i += l
+	}
+	return 0, false
 }
 
 func readSeg(t *testing.T, c *websocket.Conn, timeout time.Duration) *tcpSeg {
@@ -99,9 +142,11 @@ func readSeg(t *testing.T, c *websocket.Conn, timeout time.Duration) *tcpSeg {
 			t.Fatal("bad TCP checksum")
 		}
 		doff := int(th[12]>>4) * 4
+		mssVal, hasMSS := testMSSOption(th)
 		return &tcpSeg{flags: th[13], seq: binary.BigEndian.Uint32(th[4:8]),
 			ack: binary.BigEndian.Uint32(th[8:12]), payload: append([]byte{}, th[doff:]...),
-			src: net.IP(append([]byte{}, ip[8:24]...)), dst: net.IP(append([]byte{}, ip[24:40]...))}
+			src: net.IP(append([]byte{}, ip[8:24]...)), dst: net.IP(append([]byte{}, ip[24:40]...)),
+			frameLen: len(f), ipLen: 40 + ln, mss: mssVal, hasMSS: hasMSS}
 	}
 	t.Fatal("timeout")
 	return nil
@@ -791,4 +836,324 @@ func TestDNS64TTLClamp(t *testing.T) {
 	if !a.AAAA.Equal(net.IP(want)) {
 		t.Fatalf("bad synthesized addr %v", a.AAAA)
 	}
+}
+
+// --- NAT64 IPv6 MTU / MSS clamp regressions ---
+//
+// Regression for the round-4 Pi 3B wedge: NAT64 translated IPv4
+// MSS-1460 segments verbatim into IPv6, emitting 1520-byte IP packets
+// (1534-byte Ethernet frames). Linux smsc95xx_rx_fixup discards any RX
+// frame whose status size exceeds ETH_FRAME_LEN+12 (1530) AND drops the
+// rest of the turbo URB batch, wedging Pi 3B guests (and real Pi 3B
+// hardware through this gateway). The gateway advertises a 1500-byte
+// IPv6 link MTU (RA MTU option; createConfig MTU 1500), so IPv6-bound
+// TCP payload is capped at MSS 1440: 40 (IPv6) + 20 (TCP) + 1440 = 1500
+// IP bytes = 1514-byte Ethernet frames. No emitted frame may exceed
+// that, on either the host->guest data path or a direct send.
+
+func patternBytes(n int, seed byte) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i*31 + int(seed))
+	}
+	return b
+}
+
+// mkTCPSYNWithMSS builds a guest SYN carrying an MSS option.
+func mkTCPSYNWithMSS(t *testing.T, srcIP, dstIP net.IP, sport, dport uint16, seq uint32, mss uint16) []byte {
+	t.Helper()
+	th := make([]byte, 24)
+	binary.BigEndian.PutUint16(th[0:2], sport)
+	binary.BigEndian.PutUint16(th[2:4], dport)
+	binary.BigEndian.PutUint32(th[4:8], seq)
+	th[12], th[13] = 0x60, 0x02 // 24-byte header, SYN
+	binary.BigEndian.PutUint16(th[14:16], 8192)
+	th[20], th[21] = 2, 4
+	binary.BigEndian.PutUint16(th[22:24], mss)
+	cs := ip6UpperSum(srcIP, dstIP, 6, th)
+	if cs == 0 {
+		cs = 0xFFFF
+	}
+	binary.BigEndian.PutUint16(th[16:18], cs)
+	return mkIP6(t, gwMAC6, srcIP, dstIP, 6, th)
+}
+
+// startTCPBlobServer accepts one connection at a time, writes blob,
+// then (if probeLen > 0) reports the next probeLen bytes the peer
+// sends on probeCh; otherwise it drains until EOF.
+func startTCPBlobServer(t *testing.T, blob []byte, probeLen int) (uint16, <-chan []byte, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeCh := make(chan []byte, 1)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				if _, err := c.Write(blob); err != nil {
+					return
+				}
+				if probeLen > 0 {
+					buf := make([]byte, probeLen)
+					n, _ := io.ReadFull(c, buf)
+					probeCh <- append([]byte{}, buf[:n]...)
+					return
+				}
+				_, _ = io.Copy(io.Discard, c)
+			}(c)
+		}
+	}()
+	return uint16(ln.Addr().(*net.TCPAddr).Port), probeCh, func() { ln.Close() }
+}
+
+// nat64Handshake sends a guest SYN advertising guestMSS and returns
+// the SYN-ACK, asserting the gateway advertises MSS 1440 and the
+// SYN-ACK itself fits the 1500-byte IPv6 MTU.
+func nat64Handshake(t *testing.T, c *websocket.Conn, sport, dport uint16, isn uint32, guestMSS uint16) *tcpSeg {
+	t.Helper()
+	syn := mkTCPSYNWithMSS(t, n6ULA, n6WKP, sport, dport, isn, guestMSS)
+	if err := c.WriteMessage(websocket.BinaryMessage, syn); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	var sa *tcpSeg
+	for {
+		sa = readSeg(t, c, time.Until(deadline))
+		if sa.flags&0x12 == 0x12 {
+			break
+		}
+	}
+	if sa.frameLen > 1514 || sa.ipLen > 1500 {
+		t.Fatalf("SYN-ACK over IPv6 MTU: frame %d B, ip %d B (want <=1514/<=1500)", sa.frameLen, sa.ipLen)
+	}
+	if !sa.hasMSS || sa.mss != 1440 {
+		t.Fatalf("SYN-ACK MSS option = %d (present=%v), want 1440", sa.mss, sa.hasMSS)
+	}
+	if sa.ack != isn+1 {
+		t.Fatalf("bad SYN-ACK ack=%x want %x", sa.ack, isn+1)
+	}
+	if !sa.src.Equal(n6WKP) || !sa.dst.Equal(n6ULA) {
+		t.Fatalf("bad SYN-ACK addrs %v -> %v", sa.src, sa.dst)
+	}
+	ack := mkTCPseg(t, n6ULA, n6WKP, sport, dport, isn+1, sa.seq+1, 0x10, nil)
+	if err := c.WriteMessage(websocket.BinaryMessage, ack); err != nil {
+		t.Fatal(err)
+	}
+	return sa
+}
+
+// collectDataSegments reads segments until want payload bytes have
+// arrived (checksums are validated by readSeg), returning every
+// segment seen plus the concatenated payload.
+func collectDataSegments(t *testing.T, c *websocket.Conn, want int, timeout time.Duration) ([]*tcpSeg, []byte) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var segs []*tcpSeg
+	var data []byte
+	for len(data) < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout: got %d/%d payload bytes in %d segments", len(data), want, len(segs))
+		}
+		s := readSeg(t, c, time.Until(deadline))
+		segs = append(segs, s)
+		data = append(data, s.payload...)
+	}
+	return segs, data
+}
+
+// assertSegmentsWithinMTU checks the invariants every emitted segment
+// must satisfy: Ethernet frame <=1514 B, IP <=1500 B, payload <=maxSeg,
+// and data segments contiguous in sequence starting at firstSeq.
+func assertSegmentsWithinMTU(t *testing.T, segs []*tcpSeg, firstSeq uint32, maxSeg int) {
+	t.Helper()
+	expect := firstSeq
+	for i, s := range segs {
+		if s.frameLen > 1514 || s.ipLen > 1500 {
+			t.Fatalf("seg %d (flags=%#x payload=%d): frame=%d B ip=%d B exceeds IPv6 MTU (frame<=1514 ip<=1500); the 1534 B pattern wedges smsc95xx guests",
+				i, s.flags, len(s.payload), s.frameLen, s.ipLen)
+		}
+		if len(s.payload) > maxSeg {
+			t.Fatalf("seg %d payload %d B > max %d B", i, len(s.payload), maxSeg)
+		}
+		if len(s.payload) > 0 {
+			if s.seq != expect {
+				t.Fatalf("seg %d seq=%x, want contiguous %x", i, s.seq, expect)
+			}
+			expect += uint32(len(s.payload))
+		}
+	}
+}
+
+// TestNAT64TCPUpstreamNeverExceedsIPv6MTU is the Pi 3B wedge regression:
+// a host IPv4 peer sending at MSS 1460 (one 5000-byte write; loopback
+// MSS is far larger) must reach the guest only in <=1440-byte payload
+// IPv6 segments (Ethernet <=1514), never the verbatim 1520/1534 pattern.
+func TestNAT64TCPUpstreamNeverExceedsIPv6MTU(t *testing.T) {
+	url, _, cleanup := withNAT64Server(t)
+	defer cleanup()
+	blob := patternBytes(5000, 7)
+	dport, _, stopSrv := startTCPBlobServer(t, blob, 0)
+	defer stopSrv()
+
+	c := wsDial(t, url)
+	defer c.Close()
+
+	const isn = 0x22334455
+	// Guest advertises the IPv4-style MSS 1460 it would use on IPv4;
+	// the gateway's link cap (1440) must still win on the wire.
+	sa := nat64Handshake(t, c, 41001, dport, isn, 1460)
+
+	segs, data := collectDataSegments(t, c, len(blob), 10*time.Second)
+	if !bytes.Equal(data, blob) {
+		t.Fatalf("data corrupted: got %d bytes, first diff at %d", len(data), func() int {
+			for i := range blob {
+				if i >= len(data) || data[i] != blob[i] {
+					return i
+				}
+			}
+			return -1
+		}())
+	}
+	assertSegmentsWithinMTU(t, segs, sa.seq+1, 1440)
+}
+
+// TestNAT64TCPGuestMSSClampsSegmentation covers the reverse negotiation:
+// a guest advertising a small MSS in its SYN must receive segments no
+// larger than that MSS, and guest->host stream bytes must pass through
+// the proxy untruncated (this gateway is a stream proxy, so the v4 side
+// is the host kernel socket — no packet-level v6->v4 segment is emitted).
+func TestNAT64TCPGuestMSSClampsSegmentation(t *testing.T) {
+	url, _, cleanup := withNAT64Server(t)
+	defer cleanup()
+	blob := patternBytes(2000, 11)
+	probe := patternBytes(3000, 23)
+	dport, probeCh, stopSrv := startTCPBlobServer(t, blob, len(probe))
+	defer stopSrv()
+
+	c := wsDial(t, url)
+	defer c.Close()
+
+	const isn = 0x33445566
+	sa := nat64Handshake(t, c, 41002, dport, isn, 512)
+
+	segs, data := collectDataSegments(t, c, len(blob), 10*time.Second)
+	if !bytes.Equal(data, blob) {
+		t.Fatalf("data corrupted: got %d bytes want %d", len(data), len(blob))
+	}
+	assertSegmentsWithinMTU(t, segs, sa.seq+1, 512)
+
+	// Reverse: guest sends 3000 bytes in 1000-byte segments (within the
+	// gateway-advertised 1440); the host peer must receive all of it,
+	// in order, through the proxy stream.
+	var gseq uint32 = isn + 1
+	for off := 0; off < len(probe); off += 1000 {
+		end := off + 1000
+		seg := mkTCPseg(t, n6ULA, n6WKP, 41002, dport, gseq, sa.seq+1+uint32(len(blob)), 0x18, probe[off:end])
+		if err := c.WriteMessage(websocket.BinaryMessage, seg); err != nil {
+			t.Fatal(err)
+		}
+		gseq += 1000
+	}
+	select {
+	case got := <-probeCh:
+		if !bytes.Equal(got, probe) {
+			t.Fatalf("guest->host stream truncated/corrupt: got %d bytes want %d", len(got), len(probe))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("guest->host probe never arrived at host peer")
+	}
+}
+
+// withCapturedClient exposes the server-side Client so a test can call
+// the gateway's segment sender directly and observe the frames.
+func withCapturedClient(t *testing.T) (string, *Room, chan *Client, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	room := &Room{Clients: make(map[*Client]bool), Ctx: ctx, Cancel: cancel, MacToIP: make(map[string]net.IP)}
+	room.NAT64 = newNat64Engine(ctx.Done())
+	srvCh := make(chan *Client, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		cl := &Client{Conn: c}
+		room.Lock()
+		room.Clients[cl] = true
+		room.Unlock()
+		defer func() {
+			room.Lock()
+			delete(room.Clients, cl)
+			room.Unlock()
+		}()
+		srvCh <- cl
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	return "ws" + strings.TrimPrefix(srv.URL, "http"), room, srvCh, func() { cancel(); srv.Close() }
+}
+
+// TestSendTCPSegSplitsOversizedPayloadForIPv6MTU proves the sender itself
+// segments an oversized payload (3000 B with FIN) into MTU-sized pieces
+// with correct sequence progression, FIN only on the last piece, ack
+// preserved, and valid checksums (readSeg) — regardless of how large a
+// single upstream read was.
+func TestSendTCPSegSplitsOversizedPayloadForIPv6MTU(t *testing.T) {
+	url, room, srvCh, cleanup := withCapturedClient(t)
+	defer cleanup()
+	c := wsDial(t, url)
+	defer c.Close()
+
+	var srvCl *Client
+	select {
+	case srvCl = <-srvCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server-side client never registered")
+	}
+
+	payload := patternBytes(3000, 5)
+	room.NAT64.sendTCPSeg(room, srvCl, n6MAC, n6WKP, n6ULA, 443, 41003, 1000, 2000, 0x19, payload, false)
+
+	segs, data := collectDataSegments(t, c, len(payload), 10*time.Second)
+	if !bytes.Equal(data, payload) {
+		t.Fatalf("segmented data corrupted: got %d bytes", len(data))
+	}
+	var dataSegs []*tcpSeg
+	for _, s := range segs {
+		if len(s.payload) > 0 {
+			dataSegs = append(dataSegs, s)
+		}
+	}
+	if len(dataSegs) != 3 {
+		t.Fatalf("want 3 segments for 3000 B at MSS 1440, got %d", len(dataSegs))
+	}
+	wantLens := []int{1440, 1440, 120}
+	wantFrames := []int{1514, 1514, 194}
+	wantSeqs := []uint32{1000, 2440, 3880}
+	wantFlags := []byte{0x18, 0x18, 0x19} // FIN rides only the last piece
+	for i, s := range dataSegs {
+		if len(s.payload) != wantLens[i] || s.frameLen != wantFrames[i] {
+			t.Fatalf("seg %d payload/frame = %d/%d, want %d/%d", i, len(s.payload), s.frameLen, wantLens[i], wantFrames[i])
+		}
+		if s.seq != wantSeqs[i] || s.ack != 2000 {
+			t.Fatalf("seg %d seq/ack = %x/%x, want %x/2000", i, s.seq, s.ack, wantSeqs[i])
+		}
+		if s.flags != wantFlags[i] {
+			t.Fatalf("seg %d flags = %#x, want %#x", i, s.flags, wantFlags[i])
+		}
+		if !s.src.Equal(n6WKP) || !s.dst.Equal(n6ULA) {
+			t.Fatalf("seg %d addrs %v -> %v", i, s.src, s.dst)
+		}
+	}
+	assertSegmentsWithinMTU(t, segs, 1000, 1440)
 }

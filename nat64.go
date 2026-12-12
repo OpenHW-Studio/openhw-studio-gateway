@@ -55,6 +55,24 @@ const (
 	tcpStateFinHost  // host EOF seen, FIN sent, awaiting guest FIN
 )
 
+// Link MTU advertised to guests on the IPv6 side (RA MTU option in
+// ipv6.go/icmpv6.go; createConfig MTU 1500 in main.go). An IPv4
+// segment at MSS 1460 has IP total 1500; translated verbatim to IPv6
+// (40-byte header vs IPv4's 20) it becomes 1520-byte IP / 1534-byte
+// Ethernet — over MTU, and Linux smsc95xx_rx_fixup discards any RX
+// frame whose status size exceeds ETH_FRAME_LEN+12 (1530) plus the
+// rest of its turbo URB batch, wedging Pi 3B guests (and real Pi 3B
+// hardware through this gateway). So IPv6-bound TCP payload is capped
+// at MSS 1440: 40 (IPv6) + 20 (TCP) + 1440 = 1500 IP bytes, i.e.
+// 1514-byte Ethernet frames.
+const (
+	nat64LinkMTU         = 1500
+	nat64IPv6HeaderLen   = 40
+	nat64TCPHeaderLen    = 20
+	nat64TCPOptionHdrLen = 24                                                    // TCP header length when the MSS option is present
+	nat64TCPMSS          = nat64LinkMTU - nat64IPv6HeaderLen - nat64TCPHeaderLen // 1440
+)
+
 type nat64TCP struct {
 	guestMAC  net.HardwareAddr
 	guestIP   net.IP
@@ -70,6 +88,21 @@ type nat64TCP struct {
 	rcvNxt    uint32 // next guest seq we expect
 	sndNxt    uint32 // next seq we send
 	lastUse   time.Time
+	// peerMSS is the MSS the guest advertised in its SYN (0 = none
+	// seen). It caps gateway->guest segment payload together with the
+	// link cap: see sendLimit.
+	peerMSS uint16
+}
+
+// sendLimit is the max TCP payload per segment toward this guest:
+// the guest-advertised MSS when it is tighter, else the IPv6 link
+// MSS (1440). A guest advertising more than the link allows (e.g.
+// an IPv4-style 1460) is capped at the link MSS.
+func (m *nat64TCP) sendLimit() int {
+	if m.peerMSS > 0 && int(m.peerMSS) < nat64TCPMSS {
+		return int(m.peerMSS)
+	}
+	return nat64TCPMSS
 }
 
 type nat64UDP struct {
@@ -570,11 +603,100 @@ func tcpFlags(b byte) (fin, syn, rst, ack bool) {
 	return b&0x01 != 0, b&0x02 != 0, b&0x04 != 0, b&0x10 != 0
 }
 
+// tcpMSSOption extracts the MSS option from a TCP header (kind 2,
+// length 4). Returns ok=false when absent or malformed.
+func tcpMSSOption(th []byte) (uint16, bool) {
+	if len(th) < 20 {
+		return 0, false
+	}
+	doff := int(th[12]>>4) * 4
+	if doff < 20 || doff > len(th) {
+		return 0, false
+	}
+	opts := th[20:doff]
+	for i := 0; i < len(opts); {
+		kind := opts[i]
+		if kind == 0 { // EOL
+			break
+		}
+		if kind == 1 { // NOP
+			i++
+			continue
+		}
+		if i+1 >= len(opts) {
+			break
+		}
+		l := int(opts[i+1])
+		if l < 2 || i+l > len(opts) {
+			break
+		}
+		if kind == 2 && l >= 4 {
+			return binary.BigEndian.Uint16(opts[i+2 : i+4]), true
+		}
+		i += l
+	}
+	return 0, false
+}
+
+// sendTCPSeg sends one TCP segment toward the guest, segmenting any
+// payload that exceeds the IPv6 link MSS (1440) into MTU-sized pieces
+// (see nat64TCPMSS). Every TCP frame this engine emits to a guest goes
+// through here, so no caller — whatever size its upstream read
+// returned — can emit a >MTU frame (the 1520-byte IP / 1534-byte
+// Ethernet pattern that wedges smsc95xx guests).
 func (e *Nat64Engine) sendTCPSeg(room *Room, owner *Client, guestMAC net.HardwareAddr, src6, dst6 net.IP, sport, dport uint16, seq, ack uint32, flags byte, payload []byte, mss bool) {
+	e.sendTCPSegMax(room, owner, guestMAC, src6, dst6, sport, dport, seq, ack, flags, payload, mss, nat64TCPMSS)
+}
+
+// sendTCPSegMax is sendTCPSeg with an explicit per-segment payload cap
+// (a flow's sendLimit: min(guest-advertised MSS, link MSS)). The cap
+// is itself clamped to the link MSS. Segmentation advances the
+// sequence number per piece, preserves the ack on every piece, puts
+// FIN/RST only on the final piece, SYN only on the first, and the MSS
+// option only on the first (SYN/SYN-ACK) piece — whose budget is
+// reduced by the 4 option bytes so header+data still fits the MTU.
+func (e *Nat64Engine) sendTCPSegMax(room *Room, owner *Client, guestMAC net.HardwareAddr, src6, dst6 net.IP, sport, dport uint16, seq, ack uint32, flags byte, payload []byte, mss bool, maxPayload int) {
+	if maxPayload <= 0 || maxPayload > nat64TCPMSS {
+		maxPayload = nat64TCPMSS
+	}
+	if len(payload) == 0 {
+		e.sendTCPSegOnce(room, owner, guestMAC, src6, dst6, sport, dport, seq, ack, flags, payload, mss)
+		return
+	}
+	for off := 0; off < len(payload); {
+		capNow := maxPayload
+		segMSS := false
+		if off == 0 && mss {
+			segMSS = true
+			if optCap := nat64LinkMTU - nat64IPv6HeaderLen - nat64TCPOptionHdrLen; optCap < capNow {
+				capNow = optCap
+			}
+		}
+		if capNow < 1 {
+			capNow = 1
+		}
+		n := capNow
+		if rem := len(payload) - off; rem < n {
+			n = rem
+		}
+		chunkFlags := flags
+		if off+n < len(payload) {
+			chunkFlags &^= 0x01 | 0x04 // FIN/RST ride only the final piece
+		}
+		if off > 0 {
+			chunkFlags &^= 0x02 // SYN rides only the first piece
+		}
+		e.sendTCPSegOnce(room, owner, guestMAC, src6, dst6, sport, dport, seq+uint32(off), ack, chunkFlags, payload[off:off+n], segMSS)
+		off += n
+	}
+}
+
+func (e *Nat64Engine) sendTCPSegOnce(room *Room, owner *Client, guestMAC net.HardwareAddr, src6, dst6 net.IP, sport, dport uint16, seq, ack uint32, flags byte, payload []byte, mss bool) {
 	th := make([]byte, 20+len(payload))
 	if mss {
 		th = make([]byte, 24+len(payload))
-		th[20], th[21], th[22], th[23] = 2, 4, 0x05, 0xA0 // MSS 1440
+		th[20], th[21] = 2, 4
+		binary.BigEndian.PutUint16(th[22:24], nat64TCPMSS) // MSS 1440
 	}
 	binary.BigEndian.PutUint16(th[0:2], sport)
 	binary.BigEndian.PutUint16(th[2:4], dport)
@@ -621,10 +743,15 @@ func (e *Nat64Engine) handleTCP(msg []byte, guestMAC net.HardwareAddr, src6, dst
 			e.mu.Unlock()
 			return true // stray non-SYN for unknown flow: drop (guest retransmits)
 		}
+		// The guest's advertised MSS caps how large a segment we may
+		// send back to it; absent one we fall back to the link MSS.
+		// (Our SYN-ACK separately advertises the link MSS 1440 for
+		// the guest->gateway direction.)
+		peerMSS, _ := tcpMSSOption(th)
 		m = &nat64TCP{
 			guestMAC: append(net.HardwareAddr{}, guestMAC...), guestIP: append(net.IP{}, src6...),
 			guestPort: sport, dstIP6: append(net.IP{}, dst6...), dstPort: dport,
-			owner: client, state: tcpStateDialing, peerISN: seq,
+			owner: client, state: tcpStateDialing, peerISN: seq, peerMSS: peerMSS,
 			rcvNxt: seq + 1, lastUse: time.Now(),
 		}
 		e.tcp[key] = m
@@ -632,9 +759,13 @@ func (e *Nat64Engine) handleTCP(msg []byte, guestMAC net.HardwareAddr, src6, dst
 		go e.tcpDial(room, key, m, dst4)
 		return true
 	}
+	// Flow fields are guarded by m.mu (upstream loop, sweeper); take it
+	// here in the established e.mu -> m.mu lock order.
+	m.mu.Lock()
 	m.owner = client
 	m.lastUse = time.Now()
 	state := m.state
+	m.mu.Unlock()
 	e.mu.Unlock()
 
 	m.mu.Lock()
@@ -744,7 +875,12 @@ func (e *Nat64Engine) tcpDial(room *Room, key string, m *nat64TCP, dst4 net.IP) 
 
 func (e *Nat64Engine) tcpUpstreamLoop(room *Room, key string, m *nat64TCP) {
 	defer m.conn.Close()
-	buf := make([]byte, 1460)
+	// Read at most the IPv6 link MSS: the v4 peer may use MSS 1460
+	// (IP total 1500), which translated verbatim becomes a 1520-byte
+	// IPv6 packet (1534-byte Ethernet) — over the advertised 1500
+	// MTU and fatal to smsc95xx guests. sendTCPSegMax re-segments to
+	// the flow's sendLimit as a second line of defence.
+	buf := make([]byte, nat64TCPMSS)
 	for {
 		select {
 		case <-e.ctxDone:
@@ -786,7 +922,7 @@ func (e *Nat64Engine) tcpUpstreamLoop(room *Room, key string, m *nat64TCP) {
 		}
 		m.mu.Lock()
 		pl := append([]byte{}, buf[:n]...)
-		e.sendTCPSeg(room, m.owner, m.guestMAC, m.dstIP6, m.guestIP, m.dstPort, m.guestPort, m.sndNxt, m.rcvNxt, 0x18, pl, false)
+		e.sendTCPSegMax(room, m.owner, m.guestMAC, m.dstIP6, m.guestIP, m.dstPort, m.guestPort, m.sndNxt, m.rcvNxt, 0x18, pl, false, m.sendLimit())
 		m.sndNxt += uint32(n)
 		m.lastUse = time.Now()
 		m.mu.Unlock()
