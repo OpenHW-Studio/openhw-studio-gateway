@@ -38,6 +38,11 @@ type Client struct {
 	// the client disconnects (see releaseLeasesForClient).
 	seenMu   sync.Mutex
 	seenMACs map[string]net.HardwareAddr
+	// DHCP lease-attempt rate state (see clientDHCPAllowed in dhcp.go):
+	// fixed-window counter bounding pool burn from one connection.
+	dhcpMu         sync.Mutex
+	dhcpWinStart   time.Time
+	dhcpCount      int
 }
 
 func (c *Client) learnMAC(mac []byte) {

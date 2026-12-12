@@ -256,6 +256,58 @@ func TestSbcRoomDNS64PassthroughTXID(t *testing.T) {
 	}
 }
 
+func TestOversizeGuestFrameClosesClient(t *testing.T) {
+	h := newAPYHarness(t, "oversize-test")
+	c := wsDial(t, h.url)
+	defer c.Close()
+	big := make([]byte, 40000)
+	copy(big[12:], []byte{0x08, 0x00})
+	if err := c.WriteMessage(websocket.BinaryMessage, big); err != nil {
+		t.Logf("client write of oversize frame failed (acceptable): %v", err)
+	}
+	// The hub's read limit must error the server read loop, which
+	// removes the client and closes the socket: our next read fails
+	// instead of the frame being silently buffered/dropped.
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, _, err := c.ReadMessage()
+	if err == nil {
+		t.Fatalf("oversize frame did not close the client connection")
+	}
+}
+
+func TestDHCPRateLimitPerClient(t *testing.T) {
+	h := newAPYHarness(t, "dhcp-rate-test")
+	c := wsDial(t, h.url)
+	defer c.Close()
+	const total = 30
+	for i := 0; i < total; i++ {
+		mac := net.HardwareAddr{0x02, 0xee, byte(i >> 8), byte(i), 0xaa, 0x55}
+		if err := c.WriteMessage(websocket.BinaryMessage, apyDHCPFrame(mac)); err != nil {
+			t.Fatalf("send discover %d: %v", i, err)
+		}
+	}
+	offers := 0
+	// One overall deadline for the whole collection: gorilla conns must
+	// not be re-read after a read-deadline error (it panics), so set the
+	// deadline once and read until it expires.
+	c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		_, msg, err := c.ReadMessage()
+		if err != nil {
+			break
+		}
+		if len(msg) >= 14 && binary.BigEndian.Uint16(msg[12:14]) == 0x0800 {
+			offers++
+		}
+	}
+	if offers == 0 {
+		t.Fatalf("no DHCP offers received at all (rate limiter too strict?)")
+	}
+	if offers > dhcpRateMax {
+		t.Fatalf("got %d offers for %d discovers, rate limit %d not enforced", offers, total, dhcpRateMax)
+	}
+}
+
 func TestSbcRoomDNS64SynthesizesToRoomULA(t *testing.T) {
 	room := sbcTestRoom(0)
 	url, done := withSbcV6Server(t, room)

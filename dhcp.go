@@ -77,7 +77,40 @@ func udpFwdLookup(sport uint16) *udpFwdEntry {
 }
 
 // handleDHCP processes DHCP Discover/Request packets, assigns an IP, and sends an Offer/ACK directly back to the client.
+// Per-client DHCP rate limit: a legit guest DHCP client retries a
+// handful of times (udhcpc/NeworkManager), while a hostile or wedged
+// client can burn pool addresses by churning source MACs (each new MAC
+// takes a pool slot; release-on-disconnect does not help while the
+// connection stays open). Fixed window: 20 lease attempts per 10 s per
+// WebSocket client. Excess DISCOVER/REQUESTs are dropped silently
+// (no lease, no reply) and logged once per window.
+const (
+	dhcpRateWindow = 10 * time.Second
+	dhcpRateMax    = 20
+)
+
+func clientDHCPAllowed(c *Client) bool {
+	if c == nil {
+		return true
+	}
+	now := time.Now()
+	c.dhcpMu.Lock()
+	defer c.dhcpMu.Unlock()
+	if now.Sub(c.dhcpWinStart) >= dhcpRateWindow || c.dhcpWinStart.IsZero() {
+		c.dhcpWinStart = now
+		c.dhcpCount = 0
+	}
+	c.dhcpCount++
+	if c.dhcpCount == dhcpRateMax+1 {
+		fmt.Printf("[DHCP] Rate limit: dropping further lease attempts from one client (>%d/%s)\n", dhcpRateMax, dhcpRateWindow)
+	}
+	return c.dhcpCount <= dhcpRateMax
+}
+
 func handleDHCP(msg []byte, packet gopacket.Packet, client *Client, room *Room) {
+	if !clientDHCPAllowed(client) {
+		return
+	}
 	fmt.Println("\n[DHCP] --- Intercepted UDP Port 67 Packet! ---")
 	ethLayer := packet.Layer(layers.LayerTypeEthernet)
 	if ethLayer == nil {

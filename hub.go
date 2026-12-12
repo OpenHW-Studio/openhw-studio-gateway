@@ -217,6 +217,12 @@ func shouldFeedVN(room *Room, sender *Client, isEspNow bool, msg []byte) bool {
 // handleClient reads Ethernet frames from a specific WebSocket client and multiplexes them.
 func handleClient(client *Client, room *Room) {
 	defer func() { removeClient(client, room) }()
+	// Hard read cap at the socket: without it, ReadMessage buffers a
+	// whole oversize/compressed message into memory before the
+	// maxGuestFrameBytes drop below ever runs (memory-exhaustion DoS
+	// from any guest client). Exceeding it errors the read loop and
+	// the client is removed like any disconnect.
+	client.Conn.SetReadLimit(maxGuestFrameBytes)
 
 	// Ping/Pong Timeout Setup
 	pongWait := 60 * time.Second
