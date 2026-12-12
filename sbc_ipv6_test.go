@@ -185,6 +185,77 @@ func TestDNSServerAddrNormalization(t *testing.T) {
 	}
 }
 
+// readSbcDNSReply reads one UDP/DNS reply frame addressed from the
+// room ULA to guest6 on sport, returning the parsed DNS message.
+func readSbcDNSReply(t *testing.T, c *websocket.Conn, room *Room, guest6 net.IP, sport uint16) *dns.Msg {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		f := wsRead(t, c, time.Until(deadline))
+		if f == nil || len(f) < 62 || f[12] != 0x86 || f[13] != 0xDD {
+			continue
+		}
+		ip := f[14:]
+		if ip[0]>>4 != 6 || ip[6] != 17 {
+			continue
+		}
+		if !net.IP(ip[8:24]).Equal(room.V6GwULA) || !net.IP(ip[24:40]).Equal(guest6) {
+			continue
+		}
+		ln := int(binary.BigEndian.Uint16(ip[4:6]))
+		uh := ip[40 : 40+ln]
+		if binary.BigEndian.Uint16(uh[2:4]) != sport {
+			continue
+		}
+		resp := new(dns.Msg)
+		if err := resp.Unpack(uh[8:]); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	t.Fatal("no DNS reply frame")
+	return nil
+}
+
+func TestSbcRoomDNS64PassthroughTXID(t *testing.T) {
+	room := sbcTestRoom(0)
+	url, done := withSbcV6Server(t, room)
+	defer done()
+	addr, stopDNS := startFakeDNS(t)
+	defer stopDNS()
+	testDNSServer = addr
+	defer func() { testDNSServer = "" }()
+
+	guest6 := append(net.IP{}, room.V6Prefix...)
+	guest6[15] = 2
+	c := wsDial(t, url)
+	defer c.Close()
+	// both.test has real A and AAAA records: both take passthrough paths
+	// (upstream resp), which must carry the GUEST's TXID back, not the
+	// randomized upstream one (dnsExchange assigns its own ID).
+	for _, qt := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		sport := uint16(53100 + qt)
+		m := new(dns.Msg)
+		m.SetQuestion("both.test.", qt)
+		guestID := m.Id
+		q, err := m.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame := mkUDPseg(t, guest6, room.V6GwULA, sport, 53, q)
+		if err := c.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+			t.Fatal(err)
+		}
+		resp := readSbcDNSReply(t, c, room, guest6, sport)
+		if resp.Id != guestID {
+			t.Fatalf("qtype %d: reply TXID %#x, want guest TXID %#x", qt, resp.Id, guestID)
+		}
+		if len(resp.Answer) != 1 {
+			t.Fatalf("qtype %d: want 1 passthrough answer, got %d", qt, len(resp.Answer))
+		}
+	}
+}
+
 func TestSbcRoomDNS64SynthesizesToRoomULA(t *testing.T) {
 	room := sbcTestRoom(0)
 	url, done := withSbcV6Server(t, room)

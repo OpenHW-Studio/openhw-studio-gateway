@@ -909,6 +909,12 @@ func (e *Nat64Engine) handleDNS64(msg []byte, guestMAC net.HardwareAddr, src6 ne
 	if out == nil {
 		return true
 	}
+	// Restore the GUEST's transaction ID on every path: dnsExchange
+	// randomizes the ID for the upstream exchange, and passthrough
+	// answers (real AAAA, plain A, other types) would otherwise carry
+	// the upstream ID — real stub resolvers/guests drop mismatched IDs
+	// as unauthenticated, which looked like a silent DNS64 timeout.
+	out.Id = req.Id
 	packed, err := out.Pack()
 	if err != nil {
 		return true
