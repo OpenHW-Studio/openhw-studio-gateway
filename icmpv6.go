@@ -69,11 +69,36 @@ func icmp6Send(client *Client, frame []byte) {
 	client.WriteMutex.Unlock()
 }
 
+// roomV6ULA returns the gateway IPv6 address for a room: the per-session
+// ULA for isolated sbc- rooms, the shared Pico-realm ULA otherwise.
+func roomV6ULA(room *Room) net.IP {
+	if isSbcIsolatedRoom(room) && len(room.V6GwULA) == 16 {
+		return room.V6GwULA
+	}
+	return gwULA
+}
+
+// roomV6Prefix8 returns the first 8 bytes of the room's SLAAC prefix:
+// the per-session prefix for isolated sbc- rooms, fd00:4:: otherwise.
+func roomV6Prefix8(room *Room) []byte {
+	if isSbcIsolatedRoom(room) && len(room.V6Prefix) >= 8 {
+		return room.V6Prefix[:8]
+	}
+	return ip6Pre
+}
+
 // buildRA lays out a Router Advertisement to dstIP/dstMAC with the
 // fd00:4::/64 SLAAC prefix (same bytes as the RS-triggered reply) plus
 // an RDNSS option pointing at the gateway ULA, so v6-only guests learn
 // the DNS64 resolver (fd00:4::1) from SLAAC alone.
 func buildRA(dstIP net.IP, dstMAC net.HardwareAddr) []byte {
+	return buildRAFor(dstIP, dstMAC, ip6Pre, gwULA)
+}
+
+// buildRAFor is buildRA with an explicit SLAAC prefix (first 8 bytes)
+// and RDNSS resolver — the per-session realm an isolated sbc- room
+// advertises (its own fd00:1x::/64 + its own ULA DNS64 resolver).
+func buildRAFor(dstIP net.IP, dstMAC net.HardwareAddr, prefix8 []byte, dnsIP net.IP) []byte {
 	frame := make([]byte, 256)
 	off := icmp6Start(frame, dstMAC, gwLL, dstIP, 88)
 	io := off
@@ -100,7 +125,7 @@ func buildRA(dstIP net.IP, dstMAC net.HardwareAddr) []byte {
 	binary.BigEndian.PutUint32(frame[off:], 14400) // preferred
 	off += 4
 	off += 4 // reserved
-	copy(frame[off:], ip6Pre)
+	copy(frame[off:], prefix8)
 	off += 8
 	for i := 0; i < 8; i++ {
 		frame[off] = 0
@@ -116,7 +141,7 @@ func buildRA(dstIP net.IP, dstMAC net.HardwareAddr) []byte {
 	off += 2                                     // reserved
 	binary.BigEndian.PutUint32(frame[off:], 600) // lifetime
 	off += 4
-	copy(frame[off:], gwULA) // fd00:4::1 DNS64 resolver
+	copy(frame[off:], dnsIP) // DNS64 resolver (room ULA for sbc- rooms)
 	off += 16
 	cs := icmp6Sum(gwLL, dstIP, frame[io:off])
 	binary.BigEndian.PutUint16(frame[io+2:], cs)
@@ -135,6 +160,9 @@ func raTickerLoop(room *Room) {
 			return
 		case <-t.C:
 			frame := buildRA(ip6All, mcAll)
+			if isSbcIsolatedRoom(room) {
+				frame = buildRAFor(ip6All, mcAll, roomV6Prefix8(room), roomV6ULA(room))
+			}
 			room.Lock()
 			targets := make([]*Client, 0, len(room.Clients))
 			for client := range room.Clients {
@@ -158,6 +186,14 @@ func raTickerLoop(room *Room) {
 // Requests to gateway addresses. Returns true if handled (caller skips
 // the gVisor uplink); anything else falls through to room broadcast.
 func handleICMPv6(msg []byte, client *Client) bool {
+	return handleICMPv6Room(msg, client, nil)
+}
+
+// handleICMPv6Room is handleICMPv6 with the room's IPv6 realm: isolated
+// sbc- rooms get their per-session prefix/ULA (RA prefix + RDNSS, NA and
+// echo for their ULA); other rooms keep the shared Pico realm.
+func handleICMPv6Room(msg []byte, client *Client, room *Room) bool {
+	ula := roomV6ULA(room)
 	if len(msg) < 14+40+8 {
 		return false
 	}
@@ -183,8 +219,8 @@ func handleICMPv6(msg []byte, client *Client) bool {
 			dstIP = ip6All
 			dstMAC = mcAll
 		}
-		frame := buildRA(dstIP, dstMAC)
-		fmt.Printf("[ICMPv6] RS -> RA (%dB)\n", len(frame))
+		frame := buildRAFor(dstIP, dstMAC, roomV6Prefix8(room), ula)
+		fmt.Printf("[ICMPv6] RS -> RA (%dB) prefix=%x gw=%s\n", len(frame), roomV6Prefix8(room), ula)
 		icmp6Send(client, frame)
 		return true
 
@@ -196,8 +232,8 @@ func handleICMPv6(msg []byte, client *Client) bool {
 		var gw net.IP
 		if tgt.Equal(gwLL) {
 			gw = gwLL
-		} else if tgt.Equal(gwULA) {
-			gw = gwULA
+		} else if tgt.Equal(ula) {
+			gw = ula
 		} else {
 			return false
 		}
@@ -223,7 +259,7 @@ func handleICMPv6(msg []byte, client *Client) bool {
 
 	case 128: // Echo Request to a gateway address -> Echo Reply
 		dst := net.IP(ip6[24:40])
-		if !dst.Equal(gwLL) && !dst.Equal(gwULA) {
+		if !dst.Equal(gwLL) && !dst.Equal(ula) {
 			return false
 		}
 		bodyLen := icmpLen

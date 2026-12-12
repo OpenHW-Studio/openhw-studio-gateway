@@ -141,12 +141,22 @@ func main() {
 				MacToIP:   make(map[string]net.IP),
 				Isolated:  isPublicMode() || isIsolatedSession(sessionId),
 			}
-			if isIsolatedSession(sessionId) && !isPublicMode() {
-				// Distinct first-lease octet per isolated room (.2, .18, …)
-				// so concurrent sbc- guests hold distinct leases.
-				room.NextIP = isolatedPoolStart(isolatedSeq)
+			if isIsolatedSession(sessionId) {
+				seq := isolatedSeq
 				isolatedSeq++
-				fmt.Printf("[Network Gateway] Isolated sbc- room %s: own VN, DHCP pool from 192.168.4.%d\n", sessionId, room.NextIP)
+				// Per-session IPv6 realm (fd00:1x::/64, gateway ::1):
+				// allocated with the room, released with it.
+				room.V6Prefix = sbcV6Prefix(seq)
+				ula := make([]byte, 16)
+				copy(ula, room.V6Prefix)
+				ula[15] = 1
+				room.V6GwULA = net.IP(ula)
+				if !isPublicMode() {
+					// Distinct first-lease octet per isolated room (.2, .18, …)
+					// so concurrent sbc- guests hold distinct leases.
+					room.NextIP = isolatedPoolStart(seq)
+				}
+				fmt.Printf("[Network Gateway] Isolated sbc- room %s: own VN, DHCP pool from 192.168.4.%d, IPv6 %s/64 (gw %s)\n", sessionId, room.NextIP, room.V6Prefix.Mask(net.CIDRMask(64, 128)), room.V6GwULA)
 			}
 			rooms[sessionId] = room
 

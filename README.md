@@ -100,6 +100,17 @@ could ARP and ping each other. Egress policy is the usual one (outbound
 TCP/UDP/ICMP via gVisor NAT, DNS at 192.168.4.1); there is no inbound
 exposure by default. DHCP leases are released (and logged) when the
 owning client disconnects. Guest frames over 16 KiB are dropped.
+Each isolated room also gets a per-session IPv6 realm: an
+`fd00:1x::/64` ULA prefix (stride per room, gateway at `::1`,
+link-local `fe80::1`), advertised by RAs with an RDNSS option pointing
+at that room's ULA — the DNS64 resolver for the room. DNS64 synthesizes
+`64:ff9b::/96` AAAA answers from A records and the NAT64 engine
+translates TCP/UDP/ICMPv6 echo to WKP destinations out to the host
+IPv4 network, exactly as for Pico rooms but addressed from the room's
+own prefix. The prefix is released with the room. IPv6 destinations
+outside the WKP and the room prefix (native global IPv6) are not
+routed — there is no v6 upstream in the gVisor VN; WKP-via-NAT64 is
+the v6 egress path.
 
 ### TAP Bridge Mode (Optional)
 - **Linux:** Requires `CAP_NET_ADMIN` or `sudo` to create a TAP interface.

@@ -166,12 +166,16 @@ func isV6Multicast(ip net.IP) bool {
 }
 
 func isV6OnLink(ip net.IP) bool {
+	return isV6OnLinkPre(ip, ip6Pre)
+}
+
+func isV6OnLinkPre(ip net.IP, pre []byte) bool {
 	ip = ip.To16()
-	if ip == nil {
+	if ip == nil || len(pre) < 8 {
 		return false
 	}
 	for i := 0; i < 8; i++ {
-		if ip[i] != ip6Pre[i] {
+		if ip[i] != pre[i] {
 			return false
 		}
 	}
@@ -285,8 +289,10 @@ func handleNAT64(msg []byte, client *Client, room *Room) bool {
 	}
 	guestMAC := net.HardwareAddr(append([]byte{}, msg[6:12]...))
 
+	ulaip := roomV6ULA(room)
 	// DNS64: UDP port 53 to the gateway ULA only (never hijack peers).
-	if nxt == 17 && dst6.Equal(gwULA) {
+	// For isolated sbc- rooms that is the room's per-session ULA.
+	if nxt == 17 && dst6.Equal(ulaip) {
 		if len(th) >= 8 && binary.BigEndian.Uint16(th[2:4]) == 53 {
 			return room.NAT64.handleDNS64(msg, guestMAC, src6, th, client, room)
 		}
@@ -294,8 +300,8 @@ func handleNAT64(msg []byte, client *Client, room *Room) bool {
 	}
 
 	// Room-local destinations keep the old path.
-	if isV6Multicast(dst6) || isV6LinkLocal(dst6) || isV6OnLink(dst6) ||
-		dst6.Equal(gwLL) || dst6.Equal(gwULA) {
+	if isV6Multicast(dst6) || isV6LinkLocal(dst6) || isV6OnLinkPre(dst6, roomV6Prefix8(room)) ||
+		dst6.Equal(gwLL) || dst6.Equal(ulaip) {
 		return false
 	}
 	if !inWKP(dst6) {
@@ -822,7 +828,7 @@ func dnsExchange(query []byte, qtype uint16) (*dns.Msg, error) {
 	for _, s := range servers {
 		req.Id = dns.Id()
 		req.Question[0].Qtype = qtype
-		resp, _, err := c.Exchange(req, s)
+		resp, _, err := c.Exchange(req, dnsServerAddr(s))
 		if err == nil && resp != nil {
 			return resp, nil
 		}
@@ -833,6 +839,17 @@ func dnsExchange(query []byte, qtype uint16) (*dns.Msg, error) {
 
 // testDNSServer overrides upstream resolution in unit tests.
 var testDNSServer = ""
+
+// dnsServerAddr normalizes a resolver address from /etc/resolv.conf
+// (bare IP, no port) to host:port, which miekg's Exchange requires —
+// without this, DNS64 fails instantly against a bare-IP stub resolver
+// ("missing port in address") while ported test servers mask it.
+func dnsServerAddr(s string) string {
+	if _, _, err := net.SplitHostPort(s); err == nil {
+		return s
+	}
+	return net.JoinHostPort(s, "53")
+}
 
 func (e *Nat64Engine) handleDNS64(msg []byte, guestMAC net.HardwareAddr, src6 net.IP, th []byte, client *Client, room *Room) bool {
 	if len(th) < 8 {
@@ -902,12 +919,13 @@ func (e *Nat64Engine) handleDNS64(msg []byte, guestMAC net.HardwareAddr, src6 ne
 	binary.BigEndian.PutUint16(uh[4:6], uint16(8+len(packed)))
 	binary.BigEndian.PutUint16(uh[6:8], 0)
 	copy(uh[8:], packed)
-	cs := ip6UpperSum(gwULA, src6, 17, uh)
+	srcULA := roomV6ULA(room)
+	cs := ip6UpperSum(srcULA, src6, 17, uh)
 	if cs == 0 {
 		cs = 0xFFFF
 	}
 	binary.BigEndian.PutUint16(uh[6:8], cs)
-	frame := buildIP6Reply(guestMAC, src6, gwULA, 17, 64, uh)
+	frame := buildIP6Reply(guestMAC, src6, srcULA, 17, 64, uh)
 	sendToOwner(room, client, frame)
 	fmt.Printf("[DNS64] %s %s -> %d answer(s)\n", q.Name, dns.TypeToString[q.Qtype], len(out.Answer))
 	return true

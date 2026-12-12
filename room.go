@@ -117,6 +117,12 @@ type Room struct {
 	// sessions, see flags.go): own gVisor VN, own DHCP pool, no shared-L2
 	// reachability to any other room.
 	Isolated bool
+	// V6Prefix/V6GwULA are the per-session IPv6 realm for isolated sbc-
+	// rooms (fd00:1x::/64-style ULA, gateway at ::1): allocated at room
+	// creation, released with the room on disconnect. Nil/zero for other
+	// rooms, which use the shared Pico realm (fd00:4::/64).
+	V6Prefix net.IP
+	V6GwULA  net.IP
 
 	// apOwner is the board that CLAIMS the gateway address (192.168.4.1)
 	// for itself — a guest soft AP (Pico W `WiFi.beginAP()` hardcodes the
@@ -273,6 +279,9 @@ func removeClient(client *Client, room *Room) {
 	fmt.Println("[Network Gateway] Client disconnected.")
 
 	if isEmpty {
+		if isSbcIsolatedRoom(room) && len(room.V6Prefix) == 16 {
+			fmt.Printf("[IPv6] Released per-session prefix %s/64 for room %s\n", room.V6Prefix.Mask(net.CIDRMask(64, 128)), room.SessionId)
+		}
 		fmt.Printf("[Room %s] Empty! Cleaning up virtual network...\n", room.SessionId)
 		room.Cancel() // Stop vn.AcceptQemu
 		if room.PipeToVN != nil {

@@ -14,6 +14,7 @@ package main
 
 import (
 	"flag"
+	"net"
 	"os"
 	"strings"
 )
@@ -60,6 +61,27 @@ func isolatedPoolStart(seq int) byte {
 		seq = 0
 	}
 	return byte(2 + 16*(seq%15))
+}
+
+// isSbcIsolatedRoom reports whether room is an isolated sbc- session room
+// (own VN, own DHCP pool, own IPv6 prefix) regardless of gateway mode.
+func isSbcIsolatedRoom(room *Room) bool {
+	return room != nil && room.Isolated && isIsolatedSession(room.SessionId)
+}
+
+// sbcV6Prefix allocates the per-session ULA /64 for the seq-th isolated
+// sbc- room: fd00:10::/64, fd00:11::/64, … (byte 3 = 0x10+seq, wrapping
+// after 240 rooms). Distinct from the ESP32 realm (fd00::/64) and the
+// Pico realm (fd00:4::/64); the gateway sits at prefix::1. The prefix
+// lives and dies with the room (released on disconnect, see room.go).
+func sbcV6Prefix(seq int) net.IP {
+	if seq < 0 {
+		seq = 0
+	}
+	p := make([]byte, 16)
+	p[0] = 0xFD
+	p[3] = byte(0x10 + (seq % 240))
+	return net.IP(p)
 }
 
 var (

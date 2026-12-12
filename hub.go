@@ -421,11 +421,16 @@ func handleClient(client *Client, room *Room) {
 			// answers multicast solicits with a unicast RA, which is how
 			// the ESP32 path learns boards); everything else falls to the
 			// Pico path, then to room broadcast + gVisor like before.
-			if snoopIPv6(msg, client, room) {
+			// Isolated sbc- rooms use the Pico-style realm with their own
+			// per-session prefix (handleICMPv6Room below); the ESP32
+			// unicast-RA path must not claim their Router Solicitations
+			// (a Linux guest's RS would otherwise be answered with the
+			// fd00::/64 ESP realm, no RDNSS, no per-session isolation).
+			if !isSbcIsolatedRoom(room) && snoopIPv6(msg, client, room) {
 				continue
 			}
 			if len(msg) >= 14 && binary.BigEndian.Uint16(msg[12:14]) == 0x86DD {
-				if handleICMPv6(msg, client) {
+				if handleICMPv6Room(msg, client, room) {
 					continue
 				}
 				if handleNAT64(msg, client, room) {
