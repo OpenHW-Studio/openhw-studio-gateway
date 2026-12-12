@@ -40,9 +40,9 @@ type Client struct {
 	seenMACs map[string]net.HardwareAddr
 	// DHCP lease-attempt rate state (see clientDHCPAllowed in dhcp.go):
 	// fixed-window counter bounding pool burn from one connection.
-	dhcpMu         sync.Mutex
-	dhcpWinStart   time.Time
-	dhcpCount      int
+	dhcpMu       sync.Mutex
+	dhcpWinStart time.Time
+	dhcpCount    int
 }
 
 func (c *Client) learnMAC(mac []byte) {
@@ -91,14 +91,43 @@ func releaseLeasesForClient(room *Room, client *Client) []string {
 		}
 		room.Unlock()
 	}
+	var deadTCP []net.Listener
+	var deadUDPIPs []string
 	dhcpMutex.Lock()
 	for _, mac := range macs {
 		if ip, ok := globalMacToIP[mac.String()]; ok {
 			delete(globalMacToIP, mac.String())
 			released = append(released, fmt.Sprintf("%s=%s (shared pool)", mac, ip))
+			// Close this IP's forward listeners with the lease: without
+			// this every released address leaked a TCP listener goroutine
+			// and a UDP proxy loop for the life of the gateway process.
+			ipStr := ip.String()
+			if ln, ok := globalIPListeners[ipStr]; ok {
+				deadTCP = append(deadTCP, ln)
+				delete(globalIPListeners, ipStr)
+				delete(globalIPToPort, ipStr)
+				deadUDPIPs = append(deadUDPIPs, ipStr)
+			}
 		}
 	}
 	dhcpMutex.Unlock()
+	for _, ln := range deadTCP {
+		ln.Close()
+	}
+	if len(deadUDPIPs) > 0 {
+		udpFwdMu.Lock()
+		var deadUDP []*net.UDPConn
+		for _, ipStr := range deadUDPIPs {
+			if l, ok := udpFwdListeners[ipStr]; ok {
+				deadUDP = append(deadUDP, l.uconn)
+				delete(udpFwdListeners, ipStr)
+			}
+		}
+		udpFwdMu.Unlock()
+		for _, uc := range deadUDP {
+			uc.Close()
+		}
+	}
 	for _, r := range released {
 		fmt.Printf("[DHCP] Lease released on disconnect: %s\n", r)
 	}

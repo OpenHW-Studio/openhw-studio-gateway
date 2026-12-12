@@ -19,7 +19,11 @@ var (
 	globalNextIP   byte = 2
 	globalMacToIP       = make(map[string]net.IP)
 	globalIPToPort      = make(map[string]int)
-	dhcpMutex      sync.Mutex
+	// Live TCP forward listeners by board IP, so releaseLeasesForClient
+	// can close them when a lease is released instead of leaking one
+	// listener goroutine (and its port) per released address forever.
+	globalIPListeners = make(map[string]net.Listener)
+	dhcpMutex         sync.Mutex
 )
 
 // ---- UDP forward (host -> board) --------------------------------------
@@ -175,6 +179,7 @@ func handleDHCP(msg []byte, packet gopacket.Packet, client *Client, room *Room) 
 				ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 				if err == nil {
 					globalIPToPort[ipStr] = port
+					globalIPListeners[ipStr] = ln
 					go func(listener net.Listener, targetIP string, assignedPort int) {
 						defer listener.Close()
 						for {
@@ -343,7 +348,13 @@ func handleUDPProxy(uconn *net.UDPConn, targetIP string) {
 		uconn.SetReadDeadline(time.Now().Add(60 * time.Second))
 		n, addr, err := uconn.ReadFromUDP(buf)
 		if err != nil {
-			continue
+			// Deadline expiry just re-arms the loop; any other error
+			// (e.g. the listener was closed on lease release) must exit
+			// — continuing would busy-spin on a dead socket forever.
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				continue
+			}
+			return
 		}
 		udpFwdMu.Lock()
 		l, ok := udpFwdListeners[targetIP]
