@@ -59,7 +59,9 @@ bridge design is documented in the sbc-emu repo (`docs/gateway-bridge.md`).
   pool burn from MAC churn on one connection.
 - Guest WebSocket frames are capped at the socket read limit
   (16384 B); oversize frames close the client (memory-DoS guard).
-- Gateway RSS measured ~19 MB idle, ~24 MB under dual-guest load.
+- Gateway RSS measured ~19 MB idle, ~24–36 MB under dual-guest /
+  download load; forward listeners are closed on lease release (no
+  per-lease goroutine/port retention).
 
 ## DNS / DNS64 / NAT64
 
