@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -55,6 +56,33 @@ const (
 	tcpStateFinHost  // host EOF seen, FIN sent, awaiting guest FIN
 )
 
+// Link MTU advertised to guests on the IPv6 side (RA MTU option in
+// ipv6.go/icmpv6.go; createConfig MTU 1500 in main.go). An IPv4
+// segment at MSS 1460 has IP total 1500; translated verbatim to IPv6
+// (40-byte header vs IPv4's 20) it becomes 1520-byte IP / 1534-byte
+// Ethernet — over MTU, and Linux smsc95xx_rx_fixup discards any RX
+// frame whose status size exceeds ETH_FRAME_LEN+12 (1530) plus the
+// rest of its turbo URB batch, wedging Pi 3B guests (and real Pi 3B
+// hardware through this gateway). So IPv6-bound TCP payload is capped
+// at MSS 1440: 40 (IPv6) + 20 (TCP) + 1440 = 1500 IP bytes, i.e.
+// 1514-byte Ethernet frames.
+const (
+	nat64LinkMTU         = 1500
+	nat64IPv6HeaderLen   = 40
+	nat64TCPHeaderLen    = 20
+	nat64TCPOptionHdrLen = 24                                                    // TCP header length when the MSS option is present
+	nat64TCPMSS          = nat64LinkMTU - nat64IPv6HeaderLen - nat64TCPHeaderLen // 1440
+	nat64UDPHeaderLen    = 8
+	// nat64MaxUDPPayload is the largest UDP data payload that fits the
+	// link MTU unfragmented: 40 (IPv6) + 8 (UDP) + 1452 = 1500 IP bytes.
+	nat64MaxUDPPayload = nat64LinkMTU - nat64IPv6HeaderLen - nat64UDPHeaderLen // 1452
+	// nat64FragChunk is the largest fragment payload (after the 8-byte
+	// fragment header) that fits the MTU. Non-final chunks must be a
+	// multiple of 8 bytes (fragment offsets are in 8-byte units), hence
+	// 1448 rather than 1452.
+	nat64FragChunk = 1448
+)
+
 type nat64TCP struct {
 	guestMAC  net.HardwareAddr
 	guestIP   net.IP
@@ -70,6 +98,21 @@ type nat64TCP struct {
 	rcvNxt    uint32 // next guest seq we expect
 	sndNxt    uint32 // next seq we send
 	lastUse   time.Time
+	// peerMSS is the MSS the guest advertised in its SYN (0 = none
+	// seen). It caps gateway->guest segment payload together with the
+	// link cap: see sendLimit.
+	peerMSS uint16
+}
+
+// sendLimit is the max TCP payload per segment toward this guest:
+// the guest-advertised MSS when it is tighter, else the IPv6 link
+// MSS (1440). A guest advertising more than the link allows (e.g.
+// an IPv4-style 1460) is capped at the link MSS.
+func (m *nat64TCP) sendLimit() int {
+	if m.peerMSS > 0 && int(m.peerMSS) < nat64TCPMSS {
+		return int(m.peerMSS)
+	}
+	return nat64TCPMSS
 }
 
 type nat64UDP struct {
@@ -88,18 +131,27 @@ type nat64UDP struct {
 // socket bound to the translated v4 destination. The kernel REWRITES
 // the echo ID on unprivileged sockets (per-socket identifier, visible in
 // our own probes: payload 0x1234 -> reply 0x129a/0x129b... varying per
-// socket), so we key replies by SEQ + destination instead of ID. The
-// guest's ID/seq/data pass through verbatim into the v6 echo reply.
+// socket), so replies are matched by SEQ within this flow's socket.
+// Outstanding echoes are tracked per sequence (pending): a guest ping6
+// reuses one identifier with incrementing sequences, so freezing the
+// first seq (the old single id/seq fields) dropped every later reply —
+// the 1-of-2 NAT64 ICMP loss. The guest's ID/seq/data pass through
+// verbatim into the v6 echo reply.
+type pingPending struct {
+	id    uint16
+	count int // identical echoes in flight (retransmits reuse a seq)
+}
+
 type nat64Ping struct {
 	guestMAC net.HardwareAddr
 	guestIP  net.IP
 	dstIP6   net.IP
-	id       uint16
-	seq      uint16
 	owner    *Client
 	pc       *icmp.PacketConn
 	lastUse  time.Time
 	done     chan struct{}
+	mu       sync.Mutex // guards pending
+	pending  map[uint16]pingPending
 }
 
 type Nat64Engine struct {
@@ -108,6 +160,11 @@ type Nat64Engine struct {
 	udp     map[string]*nat64UDP
 	ping    map[string]*nat64Ping
 	ctxDone <-chan struct{}
+	// fragID is the IPv6 fragment identification counter (atomic).
+	// Identification must be unique per (src, dst, next-header) within
+	// a guest's reassembly lifetime; a wrapping counter seeded from
+	// the clock at engine creation keeps concurrent datagrams apart.
+	fragID uint32
 }
 
 func newNat64Engine(ctxDone <-chan struct{}) *Nat64Engine {
@@ -116,6 +173,7 @@ func newNat64Engine(ctxDone <-chan struct{}) *Nat64Engine {
 		udp:     make(map[string]*nat64UDP),
 		ping:    make(map[string]*nat64Ping),
 		ctxDone: ctxDone,
+		fragID:  uint32(time.Now().UnixNano()),
 	}
 }
 
@@ -222,6 +280,65 @@ func buildIP6Reply(guestMAC net.HardwareAddr, guestIP, srcIP net.IP, nxt byte, h
 	copy(f[38:], guestIP.To16())
 	copy(f[54:], payload)
 	return f
+}
+
+// sendUDPToGuest emits one UDP datagram (header+data, checksum already
+// over the whole datagram in uh) toward a guest, never exceeding the
+// advertised 1500-byte IPv6 link MTU.
+//
+// Policy — fragment at IPv6 level (RFC 8200 §4.5), at this owning
+// layer, for every NAT64 UDP path (generic upstream replies and
+// DNS64 answers). Why not drop+ICMPv6 Packet Too Big, and why not
+// DNS TC truncation for the DNS64 path:
+//
+//   - These datagrams are replies to guest queries the guest sent
+//     within the MTU; replies can legitimately be larger (a host UDP
+//     peer is under no IPv6-MTU constraint, and a synthesized DNS64
+//     answer can pack past it). Fragmentation delivers them intact:
+//     Linux guests reassemble, and every fragment is <=1500 B IP /
+//     <=1514 B Ethernet, so the smsc95xx batch-drop (frame status
+//     size >1530) can never trigger. A PTB drop would instead depend
+//     on the guest sender/application doing PMTU discovery — most
+//     UDP applications ignore ICMP errors and simply time out.
+//   - DNS TC truncation was considered because handleDNS64 already
+//     parses/packs DNS. It was rejected on evidence in this codebase:
+//     there is no TCP DNS64 service for the guest resolver —
+//     handleNAT64 claims only UDP/53 to the gateway ULA, so a guest
+//     TCP retry to the ULA falls through to the IPv4-only VN and
+//     strands resolution. (A DNS server on a real 1500-MTU Ethernet
+//     likewise relies on IP fragmentation for >MTU UDP answers when
+//     the requester advertises a larger EDNS size.) Fragmentation is
+//     transparent to both paths through this one helper.
+//
+// The checksum stays valid: it is computed once over the unfragmented
+// datagram by the caller, and fragmentation does not alter the
+// upper-layer payload the guest reassembles before verifying it.
+func (e *Nat64Engine) sendUDPToGuest(room *Room, owner *Client, guestMAC net.HardwareAddr, guestIP, srcIP net.IP, uh []byte) {
+	if len(uh) <= nat64LinkMTU-nat64IPv6HeaderLen {
+		sendToOwner(room, owner, buildIP6Reply(guestMAC, guestIP, srcIP, 17, 64, uh))
+		return
+	}
+	id := atomic.AddUint32(&e.fragID, 1)
+	for off := 0; off < len(uh); {
+		end := off + nat64FragChunk
+		if end > len(uh) {
+			end = len(uh)
+		}
+		more := end < len(uh)
+		frag := make([]byte, 8+end-off)
+		frag[0] = 17 // original next-header (UDP) in every fragment header
+		// Bytes 2-3: fragment offset (13 bits, 8-byte units) | Res(2) | M(1).
+		// uh is one UDP datagram, so off/8 always fits the 13-bit field.
+		v := uint16(off/8) << 3
+		if more {
+			v |= 1
+		}
+		binary.BigEndian.PutUint16(frag[2:4], v)
+		binary.BigEndian.PutUint32(frag[4:8], id)
+		copy(frag[8:], uh[off:end])
+		sendToOwner(room, owner, buildIP6Reply(guestMAC, guestIP, srcIP, 44, 64, frag))
+		off = end
+	}
 }
 
 func sendToOwner(room *Room, owner *Client, frame []byte) {
@@ -348,8 +465,9 @@ func (e *Nat64Engine) handlePing(msg []byte, guestMAC net.HardwareAddr, src6, ds
 		}
 		m = &nat64Ping{
 			guestMAC: append(net.HardwareAddr{}, guestMAC...), guestIP: append(net.IP{}, src6...),
-			dstIP6: append(net.IP{}, dst6...), id: id, seq: seq,
-			owner: client, pc: pc, lastUse: time.Now(), done: make(chan struct{}),
+			dstIP6: append(net.IP{}, dst6...),
+			owner:  client, pc: pc, lastUse: time.Now(), done: make(chan struct{}),
+			pending: make(map[uint16]pingPending),
 		}
 		e.ping[key] = m
 		e.mu.Unlock()
@@ -359,6 +477,17 @@ func (e *Nat64Engine) handlePing(msg []byte, guestMAC net.HardwareAddr, src6, ds
 		m.owner = client
 		e.mu.Unlock()
 	}
+	// Register before writing: a loopback reply can race the write
+	// returning, and the upstream loop matches replies against pending
+	// seqs. Every echo (new seq, interleaved seq, or same-seq
+	// retransmit) gets its own pending entry so no reply is dropped
+	// for carrying a different sequence than the flow's first echo.
+	m.mu.Lock()
+	pend := m.pending[seq]
+	pend.id = id
+	pend.count++
+	m.pending[seq] = pend
+	m.mu.Unlock()
 	out := icmp.Message{
 		Type: ipv4.ICMPTypeEcho, Code: 0,
 		Body: &icmp.Echo{ID: int(id), Seq: int(seq), Data: data},
@@ -415,29 +544,59 @@ func (e *Nat64Engine) pingUpstreamLoop(room *Room, key string, m *nat64Ping, dst
 			continue
 		}
 		echo, ok := rm.Body.(*icmp.Echo)
-		// NOTE: the kernel rewrites the echo ID on unprivileged ping
-		// sockets (per-socket identifier), so match on SEQ, not ID.
-		// The reply below still carries the GUEST's id/seq verbatim.
-		if !ok || uint16(echo.Seq) != m.seq {
+		if !ok {
 			continue
 		}
-		// Re-wrap as ICMPv6 echo reply (type 129) with the guest's
-		// original ID/seq/data (not the kernel-rewritten ID).
+		// NOTE: the kernel rewrites the echo ID on unprivileged ping
+		// sockets (per-socket identifier), so match on SEQ against the
+		// pending echoes registered by handlePing, not the flow's first
+		// seq. Consuming the entry means a stray/duplicate reply for a
+		// seq nobody awaits is dropped instead of misdelivered.
+		rseq := uint16(echo.Seq)
+		m.mu.Lock()
+		pend, awaiting := m.pending[rseq]
+		if awaiting {
+			if pend.count <= 1 {
+				delete(m.pending, rseq)
+			} else {
+				pend.count--
+				m.pending[rseq] = pend
+			}
+		}
+		m.mu.Unlock()
+		if !awaiting {
+			continue
+		}
+		// Re-wrap as ICMPv6 echo reply (type 129) with the GUEST's
+		// original ID/seq for this echo (not the kernel-rewritten ID).
 		reply := make([]byte, 8+len(echo.Data))
 		reply[0], reply[1] = 129, 0
-		binary.BigEndian.PutUint16(reply[4:6], m.id)
-		binary.BigEndian.PutUint16(reply[6:8], m.seq)
+		binary.BigEndian.PutUint16(reply[4:6], pend.id)
+		binary.BigEndian.PutUint16(reply[6:8], rseq)
 		copy(reply[8:], echo.Data)
 		cs := ip6UpperSum(m.dstIP6, m.guestIP, 58, reply)
 		if cs == 0 {
 			cs = 0xFFFF
 		}
 		binary.BigEndian.PutUint16(reply[2:4], cs)
+		// Ping replies are <=MTU by construction: echo.Data mirrors the
+		// guest's own echo request, which arrived within the link MTU.
+		// Assert that bound instead of fragmenting ICMP: if a host ever
+		// returned more, drop+log (the guest retransmits) rather than
+		// emit an oversized frame toward it.
+		if len(reply) > nat64LinkMTU-nat64IPv6HeaderLen {
+			fmt.Printf("[NAT64] dropping oversized ICMPv6 echo reply (%d B IP payload > %d max) to %v\n",
+				len(reply), nat64LinkMTU-nat64IPv6HeaderLen, m.guestIP)
+			continue
+		}
 		frame := buildIP6Reply(m.guestMAC, m.guestIP, m.dstIP6, 58, 64, reply)
+		// Snapshot owner under e.mu: handlePing rewrites it under the
+		// same lock, so an unlocked read here races (found by -race).
 		e.mu.Lock()
 		m.lastUse = time.Now()
+		owner := m.owner
 		e.mu.Unlock()
-		sendToOwner(room, m.owner, frame)
+		sendToOwner(room, owner, frame)
 	}
 }
 
@@ -518,11 +677,16 @@ func (e *Nat64Engine) udpUpstreamLoop(room *Room, key string, m *nat64UDP) {
 			cs = 0xFFFF
 		}
 		binary.BigEndian.PutUint16(uh[6:8], cs)
-		frame := buildIP6Reply(m.guestMAC, m.guestIP, m.dstIP6, 17, 64, uh)
+		// Snapshot owner under e.mu (same race as the ping loop:
+		// handleUDP rewrites m.owner under this lock).
 		e.mu.Lock()
 		m.lastUse = time.Now()
+		owner := m.owner
 		e.mu.Unlock()
-		sendToOwner(room, m.owner, frame)
+		// Host datagrams >1452 B data would exceed the 1500 IP MTU
+		// translated verbatim (the 2048 B read buffer admits them);
+		// sendUDPToGuest fragments them to <=MTU pieces.
+		e.sendUDPToGuest(room, owner, m.guestMAC, m.guestIP, m.dstIP6, uh)
 	}
 }
 
@@ -532,11 +696,100 @@ func tcpFlags(b byte) (fin, syn, rst, ack bool) {
 	return b&0x01 != 0, b&0x02 != 0, b&0x04 != 0, b&0x10 != 0
 }
 
+// tcpMSSOption extracts the MSS option from a TCP header (kind 2,
+// length 4). Returns ok=false when absent or malformed.
+func tcpMSSOption(th []byte) (uint16, bool) {
+	if len(th) < 20 {
+		return 0, false
+	}
+	doff := int(th[12]>>4) * 4
+	if doff < 20 || doff > len(th) {
+		return 0, false
+	}
+	opts := th[20:doff]
+	for i := 0; i < len(opts); {
+		kind := opts[i]
+		if kind == 0 { // EOL
+			break
+		}
+		if kind == 1 { // NOP
+			i++
+			continue
+		}
+		if i+1 >= len(opts) {
+			break
+		}
+		l := int(opts[i+1])
+		if l < 2 || i+l > len(opts) {
+			break
+		}
+		if kind == 2 && l >= 4 {
+			return binary.BigEndian.Uint16(opts[i+2 : i+4]), true
+		}
+		i += l
+	}
+	return 0, false
+}
+
+// sendTCPSeg sends one TCP segment toward the guest, segmenting any
+// payload that exceeds the IPv6 link MSS (1440) into MTU-sized pieces
+// (see nat64TCPMSS). Every TCP frame this engine emits to a guest goes
+// through here, so no caller — whatever size its upstream read
+// returned — can emit a >MTU frame (the 1520-byte IP / 1534-byte
+// Ethernet pattern that wedges smsc95xx guests).
 func (e *Nat64Engine) sendTCPSeg(room *Room, owner *Client, guestMAC net.HardwareAddr, src6, dst6 net.IP, sport, dport uint16, seq, ack uint32, flags byte, payload []byte, mss bool) {
+	e.sendTCPSegMax(room, owner, guestMAC, src6, dst6, sport, dport, seq, ack, flags, payload, mss, nat64TCPMSS)
+}
+
+// sendTCPSegMax is sendTCPSeg with an explicit per-segment payload cap
+// (a flow's sendLimit: min(guest-advertised MSS, link MSS)). The cap
+// is itself clamped to the link MSS. Segmentation advances the
+// sequence number per piece, preserves the ack on every piece, puts
+// FIN/RST only on the final piece, SYN only on the first, and the MSS
+// option only on the first (SYN/SYN-ACK) piece — whose budget is
+// reduced by the 4 option bytes so header+data still fits the MTU.
+func (e *Nat64Engine) sendTCPSegMax(room *Room, owner *Client, guestMAC net.HardwareAddr, src6, dst6 net.IP, sport, dport uint16, seq, ack uint32, flags byte, payload []byte, mss bool, maxPayload int) {
+	if maxPayload <= 0 || maxPayload > nat64TCPMSS {
+		maxPayload = nat64TCPMSS
+	}
+	if len(payload) == 0 {
+		e.sendTCPSegOnce(room, owner, guestMAC, src6, dst6, sport, dport, seq, ack, flags, payload, mss)
+		return
+	}
+	for off := 0; off < len(payload); {
+		capNow := maxPayload
+		segMSS := false
+		if off == 0 && mss {
+			segMSS = true
+			if optCap := nat64LinkMTU - nat64IPv6HeaderLen - nat64TCPOptionHdrLen; optCap < capNow {
+				capNow = optCap
+			}
+		}
+		if capNow < 1 {
+			capNow = 1
+		}
+		n := capNow
+		if rem := len(payload) - off; rem < n {
+			n = rem
+		}
+		chunkFlags := flags
+		if off+n < len(payload) {
+			chunkFlags &^= 0x01 | 0x04 // FIN/RST ride only the final piece
+		}
+		if off > 0 {
+			chunkFlags &^= 0x02 // SYN rides only the first piece
+		}
+		e.sendTCPSegOnce(room, owner, guestMAC, src6, dst6, sport, dport, seq+uint32(off), ack, chunkFlags, payload[off:off+n], segMSS)
+		off += n
+	}
+}
+
+func (e *Nat64Engine) sendTCPSegOnce(room *Room, owner *Client, guestMAC net.HardwareAddr, src6, dst6 net.IP, sport, dport uint16, seq, ack uint32, flags byte, payload []byte, mss bool) {
 	th := make([]byte, 20+len(payload))
 	if mss {
 		th = make([]byte, 24+len(payload))
-		th[20], th[21], th[22], th[23] = 2, 4, 0x05, 0xA0 // MSS 1440
+		th[20], th[21] = 2, 4
+		binary.BigEndian.PutUint16(th[22:24], nat64TCPMSS) // MSS 1440
 	}
 	binary.BigEndian.PutUint16(th[0:2], sport)
 	binary.BigEndian.PutUint16(th[2:4], dport)
@@ -583,10 +836,15 @@ func (e *Nat64Engine) handleTCP(msg []byte, guestMAC net.HardwareAddr, src6, dst
 			e.mu.Unlock()
 			return true // stray non-SYN for unknown flow: drop (guest retransmits)
 		}
+		// The guest's advertised MSS caps how large a segment we may
+		// send back to it; absent one we fall back to the link MSS.
+		// (Our SYN-ACK separately advertises the link MSS 1440 for
+		// the guest->gateway direction.)
+		peerMSS, _ := tcpMSSOption(th)
 		m = &nat64TCP{
 			guestMAC: append(net.HardwareAddr{}, guestMAC...), guestIP: append(net.IP{}, src6...),
 			guestPort: sport, dstIP6: append(net.IP{}, dst6...), dstPort: dport,
-			owner: client, state: tcpStateDialing, peerISN: seq,
+			owner: client, state: tcpStateDialing, peerISN: seq, peerMSS: peerMSS,
 			rcvNxt: seq + 1, lastUse: time.Now(),
 		}
 		e.tcp[key] = m
@@ -594,9 +852,13 @@ func (e *Nat64Engine) handleTCP(msg []byte, guestMAC net.HardwareAddr, src6, dst
 		go e.tcpDial(room, key, m, dst4)
 		return true
 	}
+	// Flow fields are guarded by m.mu (upstream loop, sweeper); take it
+	// here in the established e.mu -> m.mu lock order.
+	m.mu.Lock()
 	m.owner = client
 	m.lastUse = time.Now()
 	state := m.state
+	m.mu.Unlock()
 	e.mu.Unlock()
 
 	m.mu.Lock()
@@ -706,7 +968,12 @@ func (e *Nat64Engine) tcpDial(room *Room, key string, m *nat64TCP, dst4 net.IP) 
 
 func (e *Nat64Engine) tcpUpstreamLoop(room *Room, key string, m *nat64TCP) {
 	defer m.conn.Close()
-	buf := make([]byte, 1460)
+	// Read at most the IPv6 link MSS: the v4 peer may use MSS 1460
+	// (IP total 1500), which translated verbatim becomes a 1520-byte
+	// IPv6 packet (1534-byte Ethernet) — over the advertised 1500
+	// MTU and fatal to smsc95xx guests. sendTCPSegMax re-segments to
+	// the flow's sendLimit as a second line of defence.
+	buf := make([]byte, nat64TCPMSS)
 	for {
 		select {
 		case <-e.ctxDone:
@@ -748,7 +1015,7 @@ func (e *Nat64Engine) tcpUpstreamLoop(room *Room, key string, m *nat64TCP) {
 		}
 		m.mu.Lock()
 		pl := append([]byte{}, buf[:n]...)
-		e.sendTCPSeg(room, m.owner, m.guestMAC, m.dstIP6, m.guestIP, m.dstPort, m.guestPort, m.sndNxt, m.rcvNxt, 0x18, pl, false)
+		e.sendTCPSegMax(room, m.owner, m.guestMAC, m.dstIP6, m.guestIP, m.dstPort, m.guestPort, m.sndNxt, m.rcvNxt, 0x18, pl, false, m.sendLimit())
 		m.sndNxt += uint32(n)
 		m.lastUse = time.Now()
 		m.mu.Unlock()
@@ -931,8 +1198,10 @@ func (e *Nat64Engine) handleDNS64(msg []byte, guestMAC net.HardwareAddr, src6 ne
 		cs = 0xFFFF
 	}
 	binary.BigEndian.PutUint16(uh[6:8], cs)
-	frame := buildIP6Reply(guestMAC, src6, srcULA, 17, 64, uh)
-	sendToOwner(room, client, frame)
+	// A synthesized/passthrough answer can pack past the link MTU;
+	// sendUDPToGuest fragments it (see there for why fragmentation,
+	// not DNS TC truncation, is this gateway's policy).
+	e.sendUDPToGuest(room, client, guestMAC, src6, srcULA, uh)
 	fmt.Printf("[DNS64] %s %s -> %d answer(s)\n", q.Name, dns.TypeToString[q.Qtype], len(out.Answer))
 	return true
 }
