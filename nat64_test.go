@@ -437,6 +437,159 @@ func TestNAT64Ping(t *testing.T) {
 	readPing6Reply(t, c, 0x1234, 7, data, 10*time.Second)
 }
 
+type pingReply struct {
+	id   uint16
+	seq  uint16
+	data []byte
+}
+
+// collectPingReplies reads echo replies until want of them arrive or the
+// deadline passes, returning whatever was collected (no Fatal on timeout,
+// so callers can report exact counts for the NAT64 ICMP regression).
+func collectPingReplies(t *testing.T, c *websocket.Conn, want int, timeout time.Duration) []pingReply {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var out []pingReply
+	for len(out) < want && time.Now().Before(deadline) {
+		f := wsRead(t, c, time.Until(deadline))
+		if f == nil {
+			break
+		}
+		if len(f) < 14+40+8 || f[12] != 0x86 || f[13] != 0xDD {
+			continue
+		}
+		ip := f[14:]
+		if ip[0]>>4 != 6 || ip[6] != 58 {
+			continue
+		}
+		ln := int(binary.BigEndian.Uint16(ip[4:6]))
+		th := ip[40 : 40+ln]
+		if len(th) < 8 || th[0] != 129 || th[1] != 0 {
+			continue
+		}
+		if ip6UpperSum(ip[8:24], ip[24:40], 58, th) != 0 {
+			t.Fatal("bad echo-reply checksum")
+		}
+		if !net.IP(ip[8:24]).Equal(n6WKP) || !net.IP(ip[24:40]).Equal(n6ULA) {
+			t.Fatalf("bad ping addrs %v -> %v", net.IP(ip[8:24]), net.IP(ip[24:40]))
+		}
+		out = append(out, pingReply{
+			id:   binary.BigEndian.Uint16(th[4:6]),
+			seq:  binary.BigEndian.Uint16(th[6:8]),
+			data: append([]byte{}, th[8:]...),
+		})
+	}
+	return out
+}
+
+// TestNAT64ICMPSecondEcho is the regression for the 1-of-2 NAT64 ICMP loss:
+// a guest ping6 (fixed identifier, incrementing sequence) must get EVERY
+// echo reply, not only the first. Sequential same-id/different-seq.
+func TestNAT64ICMPSecondEcho(t *testing.T) {
+	url, _, cleanup := withNAT64Server(t)
+	defer cleanup()
+	c := wsDial(t, url)
+	defer c.Close()
+
+	if err := c.WriteMessage(websocket.BinaryMessage, mkPing6(t, n6ULA, n6WKP, 0x1234, 7, []byte("first-echo"))); err != nil {
+		t.Fatal(err)
+	}
+	got := collectPingReplies(t, c, 1, 5*time.Second)
+	if len(got) != 1 || got[0].id != 0x1234 || got[0].seq != 7 || string(got[0].data) != "first-echo" {
+		t.Fatalf("first echo: got %v replies %+v", len(got), got)
+	}
+	if err := c.WriteMessage(websocket.BinaryMessage, mkPing6(t, n6ULA, n6WKP, 0x1234, 8, []byte("second-echo"))); err != nil {
+		t.Fatal(err)
+	}
+	got = collectPingReplies(t, c, 1, 5*time.Second)
+	if len(got) != 1 {
+		t.Fatalf("second echo LOST: got %d replies, want 1 (id=0x1234 seq=8)", len(got))
+	}
+	if got[0].id != 0x1234 || got[0].seq != 8 || string(got[0].data) != "second-echo" {
+		t.Fatalf("second echo wrong id/seq/data: %+v", got[0])
+	}
+}
+
+// TestNAT64ICMPDifferentID: different identifiers create separate flows;
+// both replies must arrive (proves the breaking dimension is seq within
+// one flow, not flow creation).
+func TestNAT64ICMPDifferentID(t *testing.T) {
+	url, _, cleanup := withNAT64Server(t)
+	defer cleanup()
+	c := wsDial(t, url)
+	defer c.Close()
+
+	if err := c.WriteMessage(websocket.BinaryMessage, mkPing6(t, n6ULA, n6WKP, 0x1111, 1, []byte("alpha-id1"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteMessage(websocket.BinaryMessage, mkPing6(t, n6ULA, n6WKP, 0x2222, 2, []byte("bravo-id2"))); err != nil {
+		t.Fatal(err)
+	}
+	got := collectPingReplies(t, c, 2, 5*time.Second)
+	if len(got) != 2 {
+		t.Fatalf("different-id echoes: got %d replies, want 2: %+v", len(got), got)
+	}
+	seen := map[uint16]pingReply{}
+	for _, r := range got {
+		seen[r.id] = r
+	}
+	if r, ok := seen[0x1111]; !ok || r.seq != 1 || string(r.data) != "alpha-id1" {
+		t.Fatalf("missing/wrong reply id=0x1111: %+v (all: %+v)", r, got)
+	}
+	if r, ok := seen[0x2222]; !ok || r.seq != 2 || string(r.data) != "bravo-id2" {
+		t.Fatalf("missing/wrong reply id=0x2222: %+v (all: %+v)", r, got)
+	}
+}
+
+// TestNAT64ICMPInterleavedEchoes: both requests in flight before any reply
+// is read (same id, seq 1 then 2). Both must complete with correct id/seq.
+func TestNAT64ICMPInterleavedEchoes(t *testing.T) {
+	url, _, cleanup := withNAT64Server(t)
+	defer cleanup()
+	c := wsDial(t, url)
+	defer c.Close()
+
+	if err := c.WriteMessage(websocket.BinaryMessage, mkPing6(t, n6ULA, n6WKP, 0x3344, 1, []byte("inflight-1"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteMessage(websocket.BinaryMessage, mkPing6(t, n6ULA, n6WKP, 0x3344, 2, []byte("inflight-2"))); err != nil {
+		t.Fatal(err)
+	}
+	got := collectPingReplies(t, c, 2, 5*time.Second)
+	if len(got) != 2 {
+		t.Fatalf("interleaved echoes: got %d replies, want 2: %+v", len(got), got)
+	}
+	seen := map[uint16]pingReply{}
+	for _, r := range got {
+		seen[r.seq] = r
+	}
+	if r, ok := seen[1]; !ok || r.id != 0x3344 || string(r.data) != "inflight-1" {
+		t.Fatalf("missing/wrong reply seq=1: %+v (all: %+v)", r, got)
+	}
+	if r, ok := seen[2]; !ok || r.id != 0x3344 || string(r.data) != "inflight-2" {
+		t.Fatalf("missing/wrong reply seq=2: %+v (all: %+v)", r, got)
+	}
+}
+
+// TestNAT64ICMPRetransmitSameEcho: identical (id,seq,data) sent twice
+// sequentially (retransmit-like) must answer both times.
+func TestNAT64ICMPRetransmitSameEcho(t *testing.T) {
+	url, _, cleanup := withNAT64Server(t)
+	defer cleanup()
+	c := wsDial(t, url)
+	defer c.Close()
+
+	for round := 1; round <= 2; round++ {
+		if err := c.WriteMessage(websocket.BinaryMessage, mkPing6(t, n6ULA, n6WKP, 0x4444, 9, []byte("retransmit"))); err != nil {
+			t.Fatal(err)
+		}
+		got := collectPingReplies(t, c, 1, 5*time.Second)
+		if len(got) != 1 || got[0].id != 0x4444 || got[0].seq != 9 || string(got[0].data) != "retransmit" {
+			t.Fatalf("retransmit round %d: got %d replies %+v", round, len(got), got)
+		}
+	}
+}
+
 // --- DNS64 ---
 
 func startFakeDNS(t *testing.T) (string, func()) {

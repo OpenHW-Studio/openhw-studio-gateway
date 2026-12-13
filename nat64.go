@@ -88,18 +88,27 @@ type nat64UDP struct {
 // socket bound to the translated v4 destination. The kernel REWRITES
 // the echo ID on unprivileged sockets (per-socket identifier, visible in
 // our own probes: payload 0x1234 -> reply 0x129a/0x129b... varying per
-// socket), so we key replies by SEQ + destination instead of ID. The
-// guest's ID/seq/data pass through verbatim into the v6 echo reply.
+// socket), so replies are matched by SEQ within this flow's socket.
+// Outstanding echoes are tracked per sequence (pending): a guest ping6
+// reuses one identifier with incrementing sequences, so freezing the
+// first seq (the old single id/seq fields) dropped every later reply —
+// the 1-of-2 NAT64 ICMP loss. The guest's ID/seq/data pass through
+// verbatim into the v6 echo reply.
+type pingPending struct {
+	id    uint16
+	count int // identical echoes in flight (retransmits reuse a seq)
+}
+
 type nat64Ping struct {
 	guestMAC net.HardwareAddr
 	guestIP  net.IP
 	dstIP6   net.IP
-	id       uint16
-	seq      uint16
 	owner    *Client
 	pc       *icmp.PacketConn
 	lastUse  time.Time
 	done     chan struct{}
+	mu       sync.Mutex // guards pending
+	pending  map[uint16]pingPending
 }
 
 type Nat64Engine struct {
@@ -348,8 +357,9 @@ func (e *Nat64Engine) handlePing(msg []byte, guestMAC net.HardwareAddr, src6, ds
 		}
 		m = &nat64Ping{
 			guestMAC: append(net.HardwareAddr{}, guestMAC...), guestIP: append(net.IP{}, src6...),
-			dstIP6: append(net.IP{}, dst6...), id: id, seq: seq,
-			owner: client, pc: pc, lastUse: time.Now(), done: make(chan struct{}),
+			dstIP6: append(net.IP{}, dst6...),
+			owner:  client, pc: pc, lastUse: time.Now(), done: make(chan struct{}),
+			pending: make(map[uint16]pingPending),
 		}
 		e.ping[key] = m
 		e.mu.Unlock()
@@ -359,6 +369,17 @@ func (e *Nat64Engine) handlePing(msg []byte, guestMAC net.HardwareAddr, src6, ds
 		m.owner = client
 		e.mu.Unlock()
 	}
+	// Register before writing: a loopback reply can race the write
+	// returning, and the upstream loop matches replies against pending
+	// seqs. Every echo (new seq, interleaved seq, or same-seq
+	// retransmit) gets its own pending entry so no reply is dropped
+	// for carrying a different sequence than the flow's first echo.
+	m.mu.Lock()
+	pend := m.pending[seq]
+	pend.id = id
+	pend.count++
+	m.pending[seq] = pend
+	m.mu.Unlock()
 	out := icmp.Message{
 		Type: ipv4.ICMPTypeEcho, Code: 0,
 		Body: &icmp.Echo{ID: int(id), Seq: int(seq), Data: data},
@@ -415,18 +436,35 @@ func (e *Nat64Engine) pingUpstreamLoop(room *Room, key string, m *nat64Ping, dst
 			continue
 		}
 		echo, ok := rm.Body.(*icmp.Echo)
-		// NOTE: the kernel rewrites the echo ID on unprivileged ping
-		// sockets (per-socket identifier), so match on SEQ, not ID.
-		// The reply below still carries the GUEST's id/seq verbatim.
-		if !ok || uint16(echo.Seq) != m.seq {
+		if !ok {
 			continue
 		}
-		// Re-wrap as ICMPv6 echo reply (type 129) with the guest's
-		// original ID/seq/data (not the kernel-rewritten ID).
+		// NOTE: the kernel rewrites the echo ID on unprivileged ping
+		// sockets (per-socket identifier), so match on SEQ against the
+		// pending echoes registered by handlePing, not the flow's first
+		// seq. Consuming the entry means a stray/duplicate reply for a
+		// seq nobody awaits is dropped instead of misdelivered.
+		rseq := uint16(echo.Seq)
+		m.mu.Lock()
+		pend, awaiting := m.pending[rseq]
+		if awaiting {
+			if pend.count <= 1 {
+				delete(m.pending, rseq)
+			} else {
+				pend.count--
+				m.pending[rseq] = pend
+			}
+		}
+		m.mu.Unlock()
+		if !awaiting {
+			continue
+		}
+		// Re-wrap as ICMPv6 echo reply (type 129) with the GUEST's
+		// original ID/seq for this echo (not the kernel-rewritten ID).
 		reply := make([]byte, 8+len(echo.Data))
 		reply[0], reply[1] = 129, 0
-		binary.BigEndian.PutUint16(reply[4:6], m.id)
-		binary.BigEndian.PutUint16(reply[6:8], m.seq)
+		binary.BigEndian.PutUint16(reply[4:6], pend.id)
+		binary.BigEndian.PutUint16(reply[6:8], rseq)
 		copy(reply[8:], echo.Data)
 		cs := ip6UpperSum(m.dstIP6, m.guestIP, 58, reply)
 		if cs == 0 {
