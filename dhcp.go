@@ -50,29 +50,129 @@ var (
 	vnPipeMu        sync.Mutex // serializes length-prefixed writes to room pipes
 )
 
-// One UDP listener per board IP (created on first DHCP). The room binding
-// is refreshed on EVERY DHCP: rooms are per-connection, so a listener that
-// keeps injecting into a dead room's pipe would blackhole everything.
-// uport is the host-side listen port for THIS board (allocated per-IP like
-// the TCP forward above, NOT a fixed 5683: a second board's bind would
-// otherwise fail and steal the first board's forward). Reported to the
-// host via the UDP_FORWARD message so tests send to the right port.
+// One UDP listener per (forwarding scope, board IP), created on first
+// DHCP in that scope. The room binding is refreshed on EVERY DHCP: rooms
+// are per-connection, so a listener that keeps injecting into a dead
+// room's pipe would blackhole everything.
+// uport is the host-side listen port for THIS board (allocated per-scope/
+// per-IP like the TCP forward above, NOT a fixed 5683: a second board's
+// bind would otherwise fail and steal the first board's forward).
+// Reported to the host via the UDP_FORWARD message so tests send to the
+// right port.
+//
+// Scoping (round-8 fix for the worker-O live-cell finding): the key is
+// NOT the bare IP string. In a mixed gateway a shared-pool guest and an
+// isolated sbc- room can both hold 192.168.4.2 (each pool counts from
+// .2), and each isolated room has its OWN VN/pipe — keying by IP alone
+// let the isolated room's DHCP refresh overwrite the shared listener's
+// room binding, so host frames for the shared guest were injected into
+// the isolated room. The scope is therefore the room's SessionId for
+// room-pool rooms (public mode / isolated sbc- rooms, matching the DHCP
+// lease branch in handleDHCP) and "" (one shared namespace) for
+// shared-pool rooms, which preserves the historical non-room behaviour:
+// one listener per IP across all shared rooms, refreshed to the room
+// that most recently leased the IP. The UDP proxy loop is bound to its
+// listener by key at creation, so a refresh can never retarget another
+// scope's socket.
 type udpFwdListener struct {
-	uconn *net.UDPConn
-	uport int
-	room  *Room
-	mac   string
+	uconn    *net.UDPConn
+	uport    int
+	room     *Room
+	mac      string
+	key      string
+	targetIP string
+	scope    string
 }
 
 var udpFwdListeners = make(map[string]*udpFwdListener)
 
+// udpFwdScope is the forwarding-scope component of a listener key:
+// SessionId for room-pool rooms (own VN, own listener lifecycle), ""
+// for the shared pool.
+func udpFwdScope(room *Room) string {
+	if room != nil && (isPublicMode() || room.Isolated) {
+		if room.SessionId != "" {
+			return room.SessionId
+		}
+		return fmt.Sprintf("room-%p", room)
+	}
+	return ""
+}
+
+func udpFwdSharedKey(ipStr string) string { return "|" + ipStr }
+
+func udpFwdKey(room *Room, ipStr string) string {
+	return udpFwdScope(room) + "|" + ipStr
+}
+
 func refreshUDPFwdRoom(ipStr string, room *Room, mac string) {
 	udpFwdMu.Lock()
 	defer udpFwdMu.Unlock()
-	if l, ok := udpFwdListeners[ipStr]; ok {
+	if l, ok := udpFwdListeners[udpFwdKey(room, ipStr)]; ok {
 		l.room = room
 		l.mac = mac
 	}
+}
+
+// ensureUDPFwdListener is the lookup-or-create for a (scope, IP) UDP
+// forward: an existing listener's room binding is refreshed to the
+// leasing room; otherwise a new socket is bound (probing upward from
+// 5683 so scopes never share a port) and its proxy loop started. Returns
+// the host listen port, or 0 if no port could be bound.
+func ensureUDPFwdListener(room *Room, ipStr, mac string) int {
+	key := udpFwdKey(room, ipStr)
+	udpFwdMu.Lock()
+	defer udpFwdMu.Unlock()
+	if l, ok := udpFwdListeners[key]; ok {
+		l.room = room
+		l.mac = mac
+		return l.uport
+	}
+	uport := 5683
+	for {
+		uaddr, uerr := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", uport))
+		if uerr != nil {
+			return 0
+		}
+		uconn, uerr := net.ListenUDP("udp", uaddr)
+		if uerr == nil {
+			udpFwdListeners[key] = &udpFwdListener{uconn: uconn, uport: uport, room: room, mac: mac, key: key, targetIP: ipStr, scope: udpFwdScope(room)}
+			go handleUDPProxy(uconn, key)
+			scope := udpFwdScope(room)
+			if scope == "" {
+				scope = "shared"
+			}
+			fmt.Printf("[Port Forward] Mapped 127.0.0.1:%d/udp -> %s:5683 (scope %s)\n", uport, ipStr, scope)
+			return uport
+		}
+		uport++
+	}
+}
+
+// closeUDPFwdListenersForRoom closes every forward listener scoped to a
+// room-pool room (its own VN died with the room). Shared-scope listeners
+// are never touched: other shared rooms may still hold those leases.
+func closeUDPFwdListenersForRoom(room *Room) int {
+	scope := udpFwdScope(room)
+	if scope == "" {
+		return 0
+	}
+	udpFwdMu.Lock()
+	var dead []*net.UDPConn
+	for k, l := range udpFwdListeners {
+		if l.scope == scope {
+			dead = append(dead, l.uconn)
+			delete(udpFwdListeners, k)
+		}
+	}
+	udpFwdMu.Unlock()
+	for _, uc := range dead {
+		uc.Close()
+	}
+	if len(dead) > 0 {
+		fmt.Printf("[Port Forward] Closed %d UDP forward listener(s) for emptied room %s\n", len(dead), room.SessionId)
+	}
+	return len(dead)
 }
 
 func udpFwdLookup(sport uint16) *udpFwdEntry {
@@ -159,6 +259,22 @@ func handleDHCP(msg []byte, packet gopacket.Packet, client *Client, room *Room) 
 		client.WriteMutex.Lock()
 		client.Conn.WriteMessage(websocket.TextMessage, []byte("BOARD_IP:"+assignedIP.String()))
 		client.WriteMutex.Unlock()
+
+		// Isolated rooms (local mode) get their OWN UDP forward listener,
+		// scoped to this room (see udpFwdScope): the shared-pool listener
+		// for the same IP string belongs to a different VN and must never
+		// be retargeted at this room (round-7 live-cell bug). TCP forward
+		// stays shared-only: handleProxy dials the GLOBAL VN, which is
+		// not this room's VN, so a per-room TCP forward would need a
+		// room-scoped dial path this tree does not have. Public mode
+		// keeps its historical "no forwards" meaning.
+		if !isPublicMode() {
+			if uport := ensureUDPFwdListener(room, assignedIP.String(), macString); uport > 0 {
+				client.WriteMutex.Lock()
+				client.Conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("UDP_FORWARD:127.0.0.1:%d", uport)))
+				client.WriteMutex.Unlock()
+			}
+		}
 	} else {
 		dhcpMutex.Lock()
 		ip, exists := globalMacToIP[macString]
@@ -202,35 +318,18 @@ func handleDHCP(msg []byte, packet gopacket.Packet, client *Client, room *Room) 
 					// DHCP would otherwise fail to bind 5683 (held by board 1)
 					// and steal board 1's forward — host reqs then inject to
 					// the WRONG board while the test polls its own (COAP_RX=0
-					// HOST_ACKS=0 with a healthy boot + association). Reuse the
-					// existing listener when this IP already has one.
-					uport := 5683
-					udpFwdMu.Lock()
-					if l, ok := udpFwdListeners[ipStr]; ok {
-						uport = l.uport
-					} else {
-						for {
-							uaddr, uerr := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", uport))
-							if uerr != nil {
-								break
-							}
-							uconn, uerr := net.ListenUDP("udp", uaddr)
-							if uerr == nil {
-								udpFwdListeners[ipStr] = &udpFwdListener{uconn: uconn, uport: uport, room: room, mac: macString}
-								go handleUDPProxy(uconn, ipStr)
-								fmt.Printf("[Port Forward] Mapped 127.0.0.1:%d/udp -> %s:5683\n", uport, ipStr)
-								break
-							}
-							uport++
-						}
-					}
-					udpFwdMu.Unlock()
+					// HOST_ACKS=0 with a healthy boot + association). Shared
+					// scope: one listener per IP, as before (ensureUDPFwdListener
+					// keyed by the shared scope for non-room-pool rooms).
+					uport := ensureUDPFwdListener(room, ipStr, macString)
 
 					// Send structured messages to the frontend
 					client.WriteMutex.Lock()
 					client.Conn.WriteMessage(websocket.TextMessage, []byte("BOARD_IP:"+ipStr))
 					client.Conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("PORT_FORWARD:http://127.0.0.1:%d", port)))
-					client.Conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("UDP_FORWARD:127.0.0.1:%d", uport)))
+					if uport > 0 {
+						client.Conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("UDP_FORWARD:127.0.0.1:%d", uport)))
+					}
 					client.WriteMutex.Unlock()
 					break
 				}
@@ -240,9 +339,11 @@ func handleDHCP(msg []byte, packet gopacket.Packet, client *Client, room *Room) 
 		dhcpMutex.Unlock()
 	}
 
-	// Refresh the UDP-forward room binding on EVERY DHCP: rooms are
-	// per-connection, so injecting into a dead room's pipe would blackhole
-	// all forwarded datagrams for the rest of the gateway's life.
+	// Refresh THIS scope's UDP-forward room binding on EVERY DHCP: rooms
+	// are per-connection, so injecting into a dead room's pipe would
+	// blackhole all forwarded datagrams for the rest of the gateway's
+	// life. Scope-keyed (udpFwdKey): an isolated room's lease refreshes
+	// only its own listener and can no longer steal the shared one.
 	refreshUDPFwdRoom(assignedIP.String(), room, macString)
 
 	var replyDHCP *dhcpv4.DHCPv4
@@ -351,7 +452,7 @@ const udpFwdReadBufSize = 65535
 // room pipe. Board replies to 192.168.4.1:<alloc> are snooped in
 // handleClient (main.go) and relayed to the host client — never entering
 // gVisor, which has no listener for them.
-func handleUDPProxy(uconn *net.UDPConn, targetIP string) {
+func handleUDPProxy(uconn *net.UDPConn, key string) {
 	defer uconn.Close()
 	buf := make([]byte, udpFwdReadBufSize)
 	for {
@@ -367,12 +468,16 @@ func handleUDPProxy(uconn *net.UDPConn, targetIP string) {
 			return
 		}
 		udpFwdMu.Lock()
-		l, ok := udpFwdListeners[targetIP]
-		if !ok || l.room == nil {
+		// Bound to THIS listener by its (scope, IP) key at creation: a
+		// refresh in another scope (same IP string, different room/VN)
+		// can never retarget this socket, and a deleted/replaced entry
+		// (lease released under us) drops instead of misinjecting.
+		l, ok := udpFwdListeners[key]
+		if !ok || l.uconn != uconn || l.room == nil {
 			udpFwdMu.Unlock()
 			continue
 		}
-		room, mac := l.room, l.mac
+		room, mac, targetIP := l.room, l.mac, l.targetIP
 		udpFwdNextSport++
 		if udpFwdNextSport < 40000 {
 			udpFwdNextSport = 40000
@@ -597,7 +702,7 @@ func injectToVN(room *Room, boardMAC string, targetIP string, sport uint16, payl
 	if pipe == nil {
 		return fmt.Errorf("room pipe gone")
 	}
-	fmt.Printf("[Port Forward] UDP inject %d bytes -> %s sport %d\n", len(payload), targetIP, sport)
+	fmt.Printf("[Port Forward] UDP inject %d bytes -> %s sport %d (room %s)\n", len(payload), targetIP, sport, room.SessionId)
 	if len(frames) > 1 {
 		fmt.Printf("[Port Forward] UDP inject fragmented at IPv4 MTU %d: %d fragments\n", nat64LinkMTU, len(frames))
 	}

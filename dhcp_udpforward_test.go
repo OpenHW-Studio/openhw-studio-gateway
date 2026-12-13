@@ -258,19 +258,20 @@ func TestUDPForwardOversizeDatagramIntact(t *testing.T) {
 		t.Fatal(err)
 	}
 	uport := uconn.LocalAddr().(*net.UDPAddr).Port
+	key := udpFwdKey(nil, targetIP) // shared scope, as the old IP-only key
 	udpFwdMu.Lock()
-	udpFwdListeners[targetIP] = &udpFwdListener{uconn: uconn, uport: uport, room: room, mac: "02:00:00:00:00:07"}
+	udpFwdListeners[key] = &udpFwdListener{uconn: uconn, uport: uport, room: room, mac: "02:00:00:00:00:07", key: key, targetIP: targetIP}
 	udpFwdMu.Unlock()
 	done := make(chan struct{})
 	go func() {
-		handleUDPProxy(uconn, targetIP)
+		handleUDPProxy(uconn, key)
 		close(done)
 	}()
 	defer func() {
 		uconn.Close()
 		<-done
 		udpFwdMu.Lock()
-		delete(udpFwdListeners, targetIP)
+		delete(udpFwdListeners, key)
 		udpFwdMu.Unlock()
 	}()
 

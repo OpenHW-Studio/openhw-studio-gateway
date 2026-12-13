@@ -59,6 +59,14 @@ bridge design is documented in the sbc-emu repo (`docs/gateway-bridge.md`).
   pool burn from MAC churn on one connection.
 - Guest WebSocket frames are capped at the socket read limit
   (16384 B); oversize frames close the client (memory-DoS guard).
+  Post-snooper Ethernet frames over the 1514 B max for the advertised
+  1500 MTU are dropped at hub ingress (log + counter, sender stays
+  connected) instead of being fed to the VN pipe or broadcast to peers;
+  ESP-NOW and vsta/EPWF raw-medium paths are exempt (see hub.go).
+- UDP forwards are keyed by (scope, board IP): shared-pool guests get
+  one listener per IP as before, each isolated sbc- room gets its own
+  listener/port bound to its own VN — the same IP leased in both pools
+  no longer cross-targets host datagrams (see dhcp.go).
 - Gateway RSS measured ~19 MB idle, ~24–36 MB under dual-guest /
   download load; forward listeners are closed on lease release (no
   per-lease goroutine/port retention).
