@@ -221,6 +221,85 @@ func TestEchoReply(t *testing.T) {
 	}
 }
 
+// TestEchoReplyLargePayload is the round-7 regression for the fixed
+// 256-byte reply buffer in handleICMPv6Room's echo case: a ping payload
+// past ~200 B used to slice frame[io:off] beyond the buffer (panic in
+// the gateway process). Payloads up to the advertised 1500-byte IPv6
+// MTU must come back intact; a payload past the MTU is answered short
+// (truncated at the MTU, length field + checksum consistent) instead
+// of panicking or emitting an oversized frame.
+func TestEchoReplyLargePayload(t *testing.T) {
+	url, done := withServer(t)
+	defer done()
+	c := wsDial(t, url)
+	defer c.Close()
+
+	mkEcho := func(n int) ([]byte, []byte) {
+		data := make([]byte, n)
+		for i := range data {
+			data[i] = byte(i*7 + 3)
+		}
+		echo := append([]byte{128, 0, 0, 0, 0x33, 0x44, 0x00, 0x09}, data...)
+		return echo, data
+	}
+
+	for _, n := range []int{300, 1200, 1400} {
+		echo, data := mkEcho(n)
+		if err := c.WriteMessage(websocket.BinaryMessage, mkFrame(t, tGwMAC, tMyIP, tGwULA, echo)); err != nil {
+			t.Fatal(err)
+		}
+		f := wsRead(t, c, 3*time.Second)
+		if f == nil {
+			t.Fatalf("no echo reply for %d-byte payload", n)
+		}
+		if len(f) != 14+40+8+n {
+			t.Fatalf("payload %d: reply frame len = %d, want %d", n, len(f), 14+40+8+n)
+		}
+		ip := f[14:]
+		if int(binary.BigEndian.Uint16(ip[4:6])) != 8+n {
+			t.Fatalf("payload %d: IPv6 payload-len field = %d, want %d", n, binary.BigEndian.Uint16(ip[4:6]), 8+n)
+		}
+		seg := ip[40:]
+		if seg[0] != 129 || string(seg[4:8]) != "\x33\x44\x00\x09" {
+			t.Fatalf("payload %d: bad echo reply header: %x", n, seg[:8])
+		}
+		if string(seg[8:]) != string(data) {
+			t.Fatalf("payload %d: data not echoed intact", n)
+		}
+		if icmp6Sum(ip[8:24], ip[24:40], seg) != 0 {
+			t.Fatalf("payload %d: bad echo checksum", n)
+		}
+		if !net.IP(ip[8:24]).Equal(tGwULA) || !net.IP(ip[24:40]).Equal(tMyIP) {
+			t.Fatalf("payload %d: reply addresses not swapped", n)
+		}
+	}
+
+	// Past-MTU payload: reply short at the MTU-derived max body
+	// (1460 B), never a panic, never an oversized or malformed frame.
+	echo, data := mkEcho(2000)
+	if err := c.WriteMessage(websocket.BinaryMessage, mkFrame(t, tGwMAC, tMyIP, tGwULA, echo)); err != nil {
+		t.Fatal(err)
+	}
+	f := wsRead(t, c, 3*time.Second)
+	if f == nil {
+		t.Fatal("no echo reply for past-MTU payload")
+	}
+	if len(f) > 1514 {
+		t.Fatalf("past-MTU reply frame = %d B, want <= 1514", len(f))
+	}
+	ip := f[14:]
+	seg := ip[40:]
+	if seg[0] != 129 || string(seg[4:8]) != "\x33\x44\x00\x09" {
+		t.Fatalf("past-MTU: bad echo reply header: %x", seg[:8])
+	}
+	if string(seg[8:]) != string(data[:len(seg)-8]) {
+		t.Fatal("past-MTU: reply data is not a prefix of the request data")
+	}
+	if icmp6Sum(ip[8:24], ip[24:40], seg) != 0 {
+		t.Fatal("past-MTU: bad echo checksum")
+	}
+}
+
 func TestShortFramesIgnored(t *testing.T) {
 	url, done := withServer(t)
 	defer done()

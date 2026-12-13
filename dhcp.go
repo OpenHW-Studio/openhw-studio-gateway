@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/gopacket"
@@ -335,6 +336,15 @@ func handleDHCP(msg []byte, packet gopacket.Packet, client *Client, room *Room) 
 	client.WriteMutex.Unlock()
 }
 
+// udpFwdReadBufSize is the host-socket read buffer for the UDP forward.
+// It covers the largest datagram IPv4 UDP can express (payload 65507 B
+// behind the 16-bit length field), so ReadFromUDP can NEVER truncate a
+// valid host datagram. (Pre-round-7 this was 2048 B: anything larger was
+// silently truncated at the socket read AND built into a single >MTU
+// frame — both hazards are gone: oversized datagrams are fragmented at
+// the IPv4 layer in injectToVN, sized to what the socket delivered.)
+const udpFwdReadBufSize = 65535
+
 // UDP port forward 127.0.0.1:<listen port> -> board:5683 (CoAP and other
 // UDP server roles on the board). The VN Dial API is TCP-only, so frames
 // are injected raw: 192.168.4.1:<alloc> -> board:5683 straight onto the
@@ -343,7 +353,7 @@ func handleDHCP(msg []byte, packet gopacket.Packet, client *Client, room *Room) 
 // gVisor, which has no listener for them.
 func handleUDPProxy(uconn *net.UDPConn, targetIP string) {
 	defer uconn.Close()
-	buf := make([]byte, 2048)
+	buf := make([]byte, udpFwdReadBufSize)
 	for {
 		uconn.SetReadDeadline(time.Now().Add(60 * time.Second))
 		n, addr, err := uconn.ReadFromUDP(buf)
@@ -433,38 +443,154 @@ func divertUDPForward(packet gopacket.Packet, room *Room) bool {
 	fmt.Printf("[Port Forward] UDP relay %d bytes -> host client for sport %d\n", len(udp.Payload), uint16(udp.DstPort))
 	return true
 }
+
+// IPv4 emit bounds for the UDP forward. The link MTU is the same
+// 1500 bytes advertised everywhere else (RA MTU option, VN createConfig,
+// nat64LinkMTU in nat64.go). A datagram that fits unfragmented carries
+// 1472 payload bytes (1500 - 20 IPv4 - 8 UDP); larger ones are sent as
+// IPv4 fragments of at most 1480 IP-payload bytes (a multiple of 8, as
+// fragment offsets require), so every frame on the pipe is <=1514 bytes.
+const (
+	udpFwdIPv4HeaderLen = 20
+	udpFwdUDPHeaderLen  = 8
+	udpFwdFragChunk     = nat64LinkMTU - udpFwdIPv4HeaderLen // 1480
+	// udpFwdMaxPayload is the largest payload the 16-bit UDP length
+	// field can express over IPv4 (65535 - 20 - 8). handleUDPProxy's
+	// read buffer already bounds socket datagrams to this; the check in
+	// injectToVN keeps direct callers honest too.
+	udpFwdMaxPayload = 65535 - udpFwdIPv4HeaderLen - udpFwdUDPHeaderLen
+)
+
+// udpFwdFragID is the IPv4 Identification counter for fragmented
+// forwards (atomic). Unfragmented datagrams carry the next value too —
+// harmless, and it keeps one code path.
+var udpFwdFragID uint32
+
+// ipv4Sum is the ones-complement checksum over the IPv4 pseudo-header
+// (src, dst, zero, protocol, upper length) plus data.
+func ipv4Sum(src, dst net.IP, proto byte, data []byte) uint16 {
+	sum := uint32(0)
+	add := func(b []byte) {
+		for i := 0; i+1 < len(b); i += 2 {
+			sum += uint32(b[i])<<8 | uint32(b[i+1])
+		}
+		if len(b)&1 != 0 {
+			sum += uint32(b[len(b)-1]) << 8
+		}
+	}
+	add(src.To4())
+	add(dst.To4())
+	sum += uint32(proto)
+	sum += uint32(len(data))
+	add(data)
+	for sum>>16 != 0 {
+		sum = (sum & 0xFFFF) + (sum >> 16)
+	}
+	return uint16(^sum)
+}
+
+// buildUDPForwardFrames crafts 192.168.4.1:<sport> -> <targetIP>:5683
+// Ethernet/IPv4/UDP frames for payload, fragmented at the IPv4 layer
+// when the datagram exceeds the link MTU.
+//
+// Policy — fragment at IPv4 level, mirroring round 6's NAT64 UDP choice
+// (sendUDPToGuest in nat64.go): the host peer is under no MTU constraint
+// and its replies can legitimately exceed 1500 bytes, while the frame
+// leaving this gateway must not. Before round 7 the whole datagram went
+// out as one frame (up to ~2090 B from the old 2048-byte read buffer,
+// more with the enlarged one) — the smsc95xx batch-drop class: Linux
+// smsc95xx_rx_fixup discards any RX frame over ETH_FRAME_LEN+12 and the
+// rest of its turbo URB batch, wedging Pi 3B-class guests. Fragmentation
+// delivers the datagram intact (the pipe forwards raw frames to the guest
+// NIC and the guest IP stack reassembles; every fragment is <=1514 B),
+// where a drop would silently lose CoAP-style requests larger than the
+// MTU and leave the host peer to time out. The UDP checksum is computed
+// once over the WHOLE datagram before fragmentation, so it stays valid
+// over the reassembled payload; each fragment carries its own IPv4
+// header checksum. No frame built here can exceed 1514 bytes.
+func buildUDPForwardFrames(dstMAC net.HardwareAddr, targetIP net.IP, sport uint16, payload []byte, fragID uint16) [][]byte {
+	srcIP := net.IPv4(192, 168, 4, 1)
+	dstIP := targetIP.To4()
+	// One whole UDP datagram first (header checksum over everything).
+	dgram := make([]byte, udpFwdUDPHeaderLen+len(payload))
+	binary.BigEndian.PutUint16(dgram[0:2], sport)
+	binary.BigEndian.PutUint16(dgram[2:4], 5683)
+	binary.BigEndian.PutUint16(dgram[4:6], uint16(len(dgram)))
+	copy(dgram[8:], payload)
+	// Checksum over the WHOLE datagram (field still zero), before
+	// fragmentation splits it — it stays valid over the reassembled
+	// payload the guest verifies.
+	ck := ipv4Sum(srcIP, dstIP, 17, dgram)
+	if ck == 0 {
+		ck = 0xFFFF // a zero UDP checksum means "no checksum" in IPv4
+	}
+	binary.BigEndian.PutUint16(dgram[6:8], ck)
+
+	var frames [][]byte
+	for off := 0; off < len(dgram); {
+		end := off + udpFwdFragChunk
+		if end > len(dgram) {
+			end = len(dgram)
+		}
+		more := end < len(dgram)
+		frame := make([]byte, 14+udpFwdIPv4HeaderLen+(end-off))
+		copy(frame[0:6], dstMAC)
+		copy(frame[6:12], net.HardwareAddr{0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xdd})
+		binary.BigEndian.PutUint16(frame[12:14], 0x0800)
+		ip := frame[14:]
+		ip[0] = 0x45 // IPv4, IHL 5, no options
+		binary.BigEndian.PutUint16(ip[2:4], uint16(udpFwdIPv4HeaderLen+(end-off)))
+		binary.BigEndian.PutUint16(ip[4:6], fragID)
+		// Flags/fragment-offset word: MF (0x2000) on all but the last
+		// fragment; offset in 8-byte units (off is always a multiple
+		// of 8: non-final chunks are udpFwdFragChunk=1480 bytes).
+		fo := uint16(off/8) & 0x1FFF
+		if more {
+			fo |= 0x2000
+		}
+		binary.BigEndian.PutUint16(ip[6:8], fo)
+		ip[8] = 64 // TTL
+		ip[9] = 17 // UDP
+		copy(ip[12:16], srcIP.To4())
+		copy(ip[16:20], dstIP)
+		// IPv4 header checksum, so far zero.
+		hsum := uint32(0)
+		for i := 0; i < udpFwdIPv4HeaderLen; i += 2 {
+			hsum += uint32(ip[i])<<8 | uint32(ip[i+1])
+		}
+		for hsum>>16 != 0 {
+			hsum = (hsum & 0xFFFF) + (hsum >> 16)
+		}
+		binary.BigEndian.PutUint16(ip[10:12], uint16(^hsum))
+		copy(ip[udpFwdIPv4HeaderLen:], dgram[off:end])
+		frames = append(frames, frame)
+		off = end
+	}
+	return frames
+}
+
 func injectToVN(room *Room, boardMAC string, targetIP string, sport uint16, payload []byte) error {
-	// Crafts 192.168.4.1:<sport> -> board:5683 and writes it
+	// Crafts 192.168.4.1:<sport> -> board:5683 and writes it/them
 	// length-prefixed onto the room pipe (same framing as the hub writer,
-	// serialized by vnPipeMu).
+	// serialized by vnPipeMu). Oversized datagrams go out as IPv4
+	// fragments (see buildUDPForwardFrames) — no frame on this pipe may
+	// exceed the 1500-byte link MTU.
 	dstMAC, err := net.ParseMAC(boardMAC)
 	if err != nil {
 		return err
 	}
-	ethLayer := &layers.Ethernet{
-		SrcMAC:       net.HardwareAddr{0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xdd},
-		DstMAC:       dstMAC,
-		EthernetType: layers.EthernetTypeIPv4,
+	dstIP := net.ParseIP(targetIP)
+	if dstIP == nil || dstIP.To4() == nil {
+		return fmt.Errorf("bad target IP %q", targetIP)
 	}
-	ipLayer := &layers.IPv4{
-		Version:  4,
-		IHL:      5,
-		TTL:      64,
-		Protocol: layers.IPProtocolUDP,
-		SrcIP:    net.IPv4(192, 168, 4, 1),
-		DstIP:    net.ParseIP(targetIP),
+	if len(payload) > udpFwdMaxPayload {
+		// Unrepresentable in a 16-bit UDP length field; the socket read
+		// path cannot produce this, so this only guards direct callers.
+		fmt.Printf("[Port Forward] UDP inject DROPPED: %d-byte payload exceeds max UDP/IPv4 payload %d (-> %s sport %d)\n", len(payload), udpFwdMaxPayload, targetIP, sport)
+		return fmt.Errorf("payload %d bytes exceeds max UDP payload %d", len(payload), udpFwdMaxPayload)
 	}
-	udpLayer := &layers.UDP{
-		SrcPort: layers.UDPPort(sport),
-		DstPort: 5683,
-	}
-	udpLayer.SetNetworkLayerForChecksum(ipLayer)
-	buffer := gopacket.NewSerializeBuffer()
-	opts := gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}
-	if serr := gopacket.SerializeLayers(buffer, opts, ethLayer, ipLayer, udpLayer, gopacket.Payload(payload)); serr != nil {
-		return serr
-	}
-	frame := buffer.Bytes()
+	fragID := uint16(atomic.AddUint32(&udpFwdFragID, 1))
+	frames := buildUDPForwardFrames(dstMAC, dstIP, sport, payload, fragID)
 	room.Lock()
 	pipe := room.PipeToVN
 	room.Unlock()
@@ -472,13 +598,20 @@ func injectToVN(room *Room, boardMAC string, targetIP string, sport uint16, payl
 		return fmt.Errorf("room pipe gone")
 	}
 	fmt.Printf("[Port Forward] UDP inject %d bytes -> %s sport %d\n", len(payload), targetIP, sport)
+	if len(frames) > 1 {
+		fmt.Printf("[Port Forward] UDP inject fragmented at IPv4 MTU %d: %d fragments\n", nat64LinkMTU, len(frames))
+	}
 	vnPipeMu.Lock()
 	defer vnPipeMu.Unlock()
-	if werr := binary.Write(pipe, binary.BigEndian, uint32(len(frame))); werr != nil {
-		return werr
+	for _, frame := range frames {
+		if werr := binary.Write(pipe, binary.BigEndian, uint32(len(frame))); werr != nil {
+			return werr
+		}
+		if _, werr := pipe.Write(frame); werr != nil {
+			return werr
+		}
 	}
-	_, werr := pipe.Write(frame)
-	return werr
+	return nil
 }
 
 func handleProxy(clientConn net.Conn, targetIP string) {
