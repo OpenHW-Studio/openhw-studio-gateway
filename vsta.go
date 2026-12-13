@@ -340,32 +340,17 @@ func vstaEnsureForwards(client *Client, ipStr string, room *Room, macString stri
 	port := globalIPToPort[ipStr]
 	dhcpMutex.Unlock()
 
-	udpFwdMu.Lock()
-	uport := 5683
-	if l, found := udpFwdListeners[ipStr]; found {
-		uport = l.uport
-	} else {
-		for {
-			uaddr, uerr := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", uport))
-			if uerr != nil {
-				break
-			}
-			uconn, uerr := net.ListenUDP("udp", uaddr)
-			if uerr == nil {
-				udpFwdListeners[ipStr] = &udpFwdListener{uconn: uconn, uport: uport, room: room, mac: macString}
-				go handleUDPProxy(uconn, ipStr)
-				fmt.Printf("[VSta] UDP forward 127.0.0.1:%d/udp -> %s:5683\n", uport, ipStr)
-				break
-			}
-			uport++
-		}
-	}
-	udpFwdMu.Unlock()
-	refreshUDPFwdRoom(ipStr, room, macString)
+	// Scope-keyed lookup-or-create (shared scope for AP-station rooms,
+	// the room's own scope for room-pool rooms): binding refresh happens
+	// inside ensure, so this path can no longer overwrite another
+	// scope's listener for the same IP string either.
+	uport := ensureUDPFwdListener(room, ipStr, macString)
 
 	client.WriteMutex.Lock()
 	client.Conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("PORT_FORWARD:http://127.0.0.1:%d", port)))
-	client.Conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("UDP_FORWARD:127.0.0.1:%d", uport)))
+	if uport > 0 {
+		client.Conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("UDP_FORWARD:127.0.0.1:%d", uport)))
+	}
 	client.WriteMutex.Unlock()
 }
 

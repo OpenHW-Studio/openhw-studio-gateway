@@ -13,6 +13,8 @@ package main
 //      guest soft AP before its first ARP announces it; see
 //      room.ClaimAPOwner). Any other text is ignored.
 //   1. snoopVStaRaw  (ESP32 Soft-AP 802.11 medium frames — vsta.go)
+//      1b. Over-MTU Ethernet guard (drop >1514 B post-snooper frames,
+//      ESP-NOW exempt; see maxGuestEthernetFrameBytes)
 //   2. DHCP dport 67 (all boards — dhcp.go; never enters gVisor). In a
 //      claimed-AP room the gateway does NOT serve leases to the AP
 //      OWNER's own connection: the packet is broadcast to room peers
@@ -43,6 +45,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/gopacket"
@@ -61,6 +64,49 @@ var gatewayIP = net.IPv4(192, 168, 4, 1)
 // only slightly larger; 16 KiB is a generous ceiling that stops a broken
 // or hostile client from making the hub buffer unbounded frames.
 const maxGuestFrameBytes = 16384
+
+// maxGuestEthernetFrameBytes is the largest well-formed Ethernet frame on
+// this hub's links: 14-byte header + the advertised 1500-byte MTU (RA MTU
+// option, VN createConfig, nat64LinkMTU) = 1514 bytes — the same bound
+// every gateway-originated path already emits (NAT64 segmentation,
+// UDP-forward IPv4 fragmentation: no frame on a pipe exceeds 1514 B).
+// A guest frame over this bound is never well-formed Ethernet here: there
+// is no jumbo/VLAN/TSO-capture path on this hub, and a guest stack that
+// wants >MTU delivery fragments at the IP layer itself (each fragment a
+// <=1514 B frame, as the NAT64/UDP-forward paths do outbound). Before
+// this guard such frames (up to the 16384 B WS cap) were fed verbatim to
+// the length-prefixed VN pipe — which accepts them without a size check
+// — and broadcast verbatim to room peers, whose NIC drivers can wedge on
+// >MTU RX (the smsc95xx batch-drop class). Fragmenting a guest-originated
+// L2 frame at the hub was rejected: the hub is a medium, not an IP
+// endpoint; peers (802.11-originated and ESP-NOW paths share this loop)
+// expect single medium frames, and rewriting a peer's frame into IP
+// fragments would corrupt exactly the semantics the broadcast exists to
+// carry. Drop + log + counter at ingress is the owning-layer fix.
+//
+// Placement: the drop runs in handleClient AFTER snoopVStaRaw claims the
+// vsta paths (EPWF-marked frames and raw 802.11 management frames — all
+// claimed there, never reaching this point) and explicitly exempts
+// ESP-NOW magic frames below (raw-medium room broadcast, never VN).
+// Everything after the snooper on this path is treated as Ethernet.
+const maxGuestEthernetFrameBytes = 1514
+
+// guestOversizeFrameDrops counts guest Ethernet frames dropped by the
+// ingress MTU guard (atomic).
+var guestOversizeFrameDrops uint64
+
+// isEspNowFrame reports the ESP-NOW magic prefix (raw 802.11 medium
+// frames relayed room-locally, never fed to gVisor).
+func isEspNowFrame(msg []byte) bool {
+	return len(msg) > 4 && msg[0] == 0xE5 && msg[1] == 0x50 && msg[2] == 0x4E && msg[3] == 0x57
+}
+
+// oversizeGuestEthernetFrame reports whether a post-snooper guest frame
+// exceeds the Ethernet bound. ESP-NOW frames are exempt (see above);
+// vsta/EPWF frames never reach this predicate (claimed by snoopVStaRaw).
+func oversizeGuestEthernetFrame(msg []byte) bool {
+	return len(msg) > maxGuestEthernetFrameBytes && !isEspNowFrame(msg)
+}
 
 // ClaimAPOwner records that `client` owns the gateway address (a guest
 // soft AP). The room then stops answering ARP requests for .1 so the AP
@@ -316,6 +362,17 @@ func handleClient(client *Client, room *Room) {
 			if snoopVStaRaw(msg, client, room) {
 				continue
 			}
+			// (1b) Over-MTU Ethernet guard: everything the vsta snooper
+			// did not claim is Ethernet on this hub (ESP-NOW exempt —
+			// see oversizeGuestEthernetFrame). Drop before any hook,
+			// MAC learning, VN feed, or room broadcast can relay it.
+			// Non-fatal: the sender stays connected and its legal
+			// frames still flow.
+			if oversizeGuestEthernetFrame(msg) {
+				n := atomic.AddUint64(&guestOversizeFrameDrops, 1)
+				fmt.Printf("[Room %s] Dropping oversized guest Ethernet frame (%d bytes > %d max on the 1500 MTU; drop #%d)\n", room.SessionId, len(msg), maxGuestEthernetFrameBytes, n)
+				continue
+			}
 			if len(msg) >= 14 {
 				dst := msg[0:6]
 				src := msg[6:12]
@@ -447,7 +504,7 @@ func handleClient(client *Client, room *Room) {
 			// ESP-NOW medium frames (magic-prefixed raw 802.11): broadcast
 			// to room peers but NEVER feed gVisor (it would choke on the
 			// 802.11 bytes as Ethernet). Peers strip the magic on receipt.
-			isEspNow := len(msg) > 4 && msg[0] == 0xE5 && msg[1] == 0x50 && msg[2] == 0x4E && msg[3] == 0x57
+			isEspNow := isEspNowFrame(msg)
 			if shouldFeedVN(room, client, isEspNow, msg) {
 				// 1. Send frame to gVisor stack (skipped for ESP-NOW
 				// frames and AP-owned flows in claimed-AP rooms —

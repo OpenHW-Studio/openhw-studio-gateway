@@ -262,20 +262,39 @@ func handleICMPv6Room(msg []byte, client *Client, room *Room) bool {
 		if !dst.Equal(gwLL) && !dst.Equal(ula) {
 			return false
 		}
+		if icmpLen < 8 {
+			return false
+		}
+		// Size the reply from the actual echo body — the shared 256-byte
+		// frame above is only big enough for the fixed-size NA, and
+		// slicing a >~200-byte echo reply out of it panicked the
+		// gateway (round 7). A body past the advertised 1500-byte IPv6
+		// MTU (a kernel ping6 on this link never emits one unfragmented;
+		// only a crafted sender can) is answered short: truncated at
+		// the MTU-derived max body (1500-byte IPv6 packet − 40-byte
+		// header = 1460) with the IPv6 length field and checksum
+		// recomputed over the short body, so the reply is always a
+		// well-formed frame of <=1514 bytes — never oversized, never
+		// malformed.
 		bodyLen := icmpLen
-		off := icmp6Start(frame, srcMAC, dst, srcIP, bodyLen)
+		if maxBody := nat64LinkMTU - nat64IPv6HeaderLen; bodyLen > maxBody {
+			fmt.Printf("[ICMPv6] Echo body %dB over MTU-derived max %d, replying short\n", bodyLen, maxBody)
+			bodyLen = maxBody
+		}
+		eframe := make([]byte, 54+bodyLen)
+		off := icmp6Start(eframe, srcMAC, dst, srcIP, bodyLen)
 		io := off
-		frame[off] = 129 // Echo Reply
+		eframe[off] = 129 // Echo Reply
 		off++
-		frame[off] = 0 // code
+		eframe[off] = 0 // code
 		off++
 		off += 2 // checksum later
-		copy(frame[off:], ic[4:icmpLen])
-		off += icmpLen - 4
-		cs := icmp6Sum(dst, srcIP, frame[io:off])
-		binary.BigEndian.PutUint16(frame[io+2:], cs)
+		copy(eframe[off:], ic[4:bodyLen])
+		off += bodyLen - 4
+		cs := icmp6Sum(dst, srcIP, eframe[io:off])
+		binary.BigEndian.PutUint16(eframe[io+2:], cs)
 		fmt.Printf("[ICMPv6] Echo -> Reply (%dB)\n", off)
-		icmp6Send(client, frame[:off])
+		icmp6Send(client, eframe[:off])
 		return true
 	}
 	return false

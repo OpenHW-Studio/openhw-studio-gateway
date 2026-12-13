@@ -80,6 +80,11 @@ func (c *Client) learnedMACs() []net.HardwareAddr {
 // until the pool wraps. Returns one description per released lease.
 func releaseLeasesForClient(room *Room, client *Client) []string {
 	var released []string
+	// UDP forward listeners to close with released leases, by their
+	// (scope, IP) key: a room-pool lease's listener is scoped to this
+	// room, a shared-pool lease's to the shared scope — closing one
+	// scope's listener must never close (or leave) the other's.
+	var deadUDPKeys []string
 	macs := client.learnedMACs()
 	if room != nil {
 		room.Lock()
@@ -87,12 +92,12 @@ func releaseLeasesForClient(room *Room, client *Client) []string {
 			if ip, ok := room.MacToIP[mac.String()]; ok {
 				delete(room.MacToIP, mac.String())
 				released = append(released, fmt.Sprintf("%s=%s (room %s pool)", mac, ip, room.SessionId))
+				deadUDPKeys = append(deadUDPKeys, udpFwdKey(room, ip.String()))
 			}
 		}
 		room.Unlock()
 	}
 	var deadTCP []net.Listener
-	var deadUDPIPs []string
 	dhcpMutex.Lock()
 	for _, mac := range macs {
 		if ip, ok := globalMacToIP[mac.String()]; ok {
@@ -106,7 +111,7 @@ func releaseLeasesForClient(room *Room, client *Client) []string {
 				deadTCP = append(deadTCP, ln)
 				delete(globalIPListeners, ipStr)
 				delete(globalIPToPort, ipStr)
-				deadUDPIPs = append(deadUDPIPs, ipStr)
+				deadUDPKeys = append(deadUDPKeys, udpFwdSharedKey(ipStr))
 			}
 		}
 	}
@@ -114,13 +119,13 @@ func releaseLeasesForClient(room *Room, client *Client) []string {
 	for _, ln := range deadTCP {
 		ln.Close()
 	}
-	if len(deadUDPIPs) > 0 {
+	if len(deadUDPKeys) > 0 {
 		udpFwdMu.Lock()
 		var deadUDP []*net.UDPConn
-		for _, ipStr := range deadUDPIPs {
-			if l, ok := udpFwdListeners[ipStr]; ok {
+		for _, key := range deadUDPKeys {
+			if l, ok := udpFwdListeners[key]; ok {
 				deadUDP = append(deadUDP, l.uconn)
-				delete(udpFwdListeners, ipStr)
+				delete(udpFwdListeners, key)
 			}
 		}
 		udpFwdMu.Unlock()
@@ -313,6 +318,11 @@ func removeClient(client *Client, room *Room) {
 	fmt.Println("[Network Gateway] Client disconnected.")
 
 	if isEmpty {
+		// Close this room's own scoped UDP forward listeners with its VN
+		// (no-op for shared rooms): a recreated room reusing the
+		// SessionId binds fresh listeners instead of inheriting a
+		// binding into the dead room's pipe.
+		closeUDPFwdListenersForRoom(room)
 		if isSbcIsolatedRoom(room) && len(room.V6Prefix) == 16 {
 			fmt.Printf("[IPv6] Released per-session prefix %s/64 for room %s\n", room.V6Prefix.Mask(net.CIDRMask(64, 128)), room.SessionId)
 		}
