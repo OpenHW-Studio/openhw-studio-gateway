@@ -10,9 +10,13 @@ Modes:
                   straight to a virtual Bumble LocalLink controller.
   3. real:        Bridges TCP 127.0.0.1:9544 to a real Bluetooth adapter via
                   Bumble (e.g. hci-socket:0 or usb:0). Requires adapter access.
+  4. bluez-room:  Unprivileged real-device scanner via BlueZ `bluetoothctl`.
+                  Publishes real nearby BLE devices as H4 LE Advertising Reports
+                  into ws://127.0.0.1:5030/api/ble-gateway?sessionId=<room>.
 """
 import argparse
 import asyncio
+import re
 import sys
 
 from bumble.controller import Controller
@@ -149,9 +153,48 @@ async def run_real(host: str, port: int, transport_spec: str) -> None:
             await server.serve_forever()
 
 
+async def run_bluez_room(gw_url: str, room: str, scan_secs: int) -> None:
+    """Unprivileged BlueZ scan -> broadcast real nearby BLE devices as H4 ADV reports."""
+    import websockets
+
+    ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+    dev_re = re.compile(r"\[(?:NEW|CHG)\]\s+Device\s+([0-9A-Fa-f:]{17})\s+(.*)")
+    seen: dict[str, str] = {}
+
+    url = f"{gw_url.rstrip('/')}?sessionId={room}"
+    print(f"[wb55_ble_bridge] bluez-room connecting to {url} (scan {scan_secs}s)", flush=True)
+    async with websockets.connect(url) as ws:
+        proc = await asyncio.create_subprocess_exec(
+            "bluetoothctl", "--timeout", str(max(2, scan_secs)), "scan", "on",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        assert proc.stdout is not None
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            line = ansi_re.sub("", raw.decode("utf-8", errors="ignore")).strip()
+            m = dev_re.search(line)
+            if not m:
+                continue
+            mac_str, name = m.group(1).upper(), m.group(2).strip()
+            if name.startswith("RSSI:") or name.startswith("TxPower:") or name.startswith("ManufacturerData"):
+                continue
+            if seen.get(mac_str) == name:
+                continue
+            seen[mac_str] = name
+            mac_be = bytes.fromhex(mac_str.replace(":", ""))
+            adv = build_adv_report(mac_be, name or mac_str, -60)
+            await ws.send(adv)
+            print(f"[wb55_ble_bridge] bluez-room adv {mac_str} ({name})", flush=True)
+        await proc.wait()
+        print(f"[wb55_ble_bridge] bluez-room done ({len(seen)} real devices)", flush=True)
+
+
 def main() -> int:
-    p = argparse.ArgumentParser(description="OpenHW WB55 BLE Bridge (Bumble room, Bumble TCP, real HCI)")
-    p.add_argument("--mode", choices=["bumble-room", "bumble-tcp", "real"], default="bumble-room")
+    p = argparse.ArgumentParser(description="OpenHW WB55 BLE Bridge (Bumble room, Bumble TCP, real HCI, BlueZ room)")
+    p.add_argument("--mode", choices=["bumble-room", "bumble-tcp", "real", "bluez-room"], default="bumble-room")
     p.add_argument("--gw-url", default="ws://127.0.0.1:5030/api/ble-gateway")
     p.add_argument("--room", default="stm32wb55-ble")
     p.add_argument("--name", default="OpenHW-Bumble")
@@ -159,6 +202,7 @@ def main() -> int:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=9544)
     p.add_argument("--transport", default="hci-socket:0")
+    p.add_argument("--scan-secs", type=int, default=5)
     args = p.parse_args()
 
     try:
@@ -166,6 +210,8 @@ def main() -> int:
             asyncio.run(run_bumble_room(args.gw_url, args.room, args.name, args.mac))
         elif args.mode == "bumble-tcp":
             asyncio.run(run_bumble_tcp(args.host, args.port, args.mac))
+        elif args.mode == "bluez-room":
+            asyncio.run(run_bluez_room(args.gw_url, args.room, args.scan_secs))
         else:
             asyncio.run(run_real(args.host, args.port, args.transport))
     except KeyboardInterrupt:
