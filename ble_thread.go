@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -95,11 +96,15 @@ func handleBLEGateway(w http.ResponseWriter, r *http.Request) {
 	}
 	defer wsConn.Close()
 
-	fmt.Println("[BLE Gateway] Browser client connected. Dialing Bumble TCP server (localhost:9544)...")
-	tcpConn, err := net.DialTimeout("tcp", "127.0.0.1:9544", 5*time.Second)
+	bumbleAddr := os.Getenv("BLE_BRIDGE_ADDR")
+	if bumbleAddr == "" {
+		bumbleAddr = "127.0.0.1:9544"
+	}
+	fmt.Printf("[BLE Gateway] Browser client connected. Dialing Bumble TCP server (%s)...\n", bumbleAddr)
+	tcpConn, err := net.DialTimeout("tcp", bumbleAddr, 5*time.Second)
 	if err != nil {
-		fmt.Printf("[BLE Gateway] Failed to connect to Bumble (port 9544): %v. Please make sure vhci_bridge.py is running.\n", err)
-		wsConn.WriteMessage(websocket.TextMessage, []byte("ERROR: Failed to connect to Bumble (port 9544). Ensure vhci_bridge.py is running."))
+		fmt.Printf("[BLE Gateway] Failed to connect to Bumble (%s): %v. Please make sure vhci_bridge.py is running.\n", bumbleAddr, err)
+		wsConn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("ERROR: Failed to connect to Bumble (%s). Ensure vhci_bridge.py is running.", bumbleAddr)))
 		return
 	}
 	defer tcpConn.Close()
