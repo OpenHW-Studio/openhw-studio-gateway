@@ -289,9 +289,9 @@ func handleDHCP(msg []byte, packet gopacket.Packet, client *Client, room *Room) 
 		assignedIP = ip
 
 		ipStr := assignedIP.String()
-		_, hasProxy := globalIPToPort[ipStr]
+		port, hasProxy := globalIPToPort[ipStr]
 		if !hasProxy {
-			port := 8080
+			port = 8080
 			for {
 				ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 				if err == nil {
@@ -309,33 +309,23 @@ func handleDHCP(msg []byte, packet gopacket.Packet, client *Client, room *Room) 
 					}(ln, ipStr, port)
 
 					fmt.Printf("[Port Forward] Mapped 127.0.0.1:%d -> %s:80\n", port, ipStr)
-
-					// UDP forward for server roles on the board (e.g. CoAP
-					// on its well-known port): 127.0.0.1:<uport> -> board:5683.
-					// Implemented below via raw-frame injection (the VN Dial
-					// API is TCP-only) — see handleUDPProxy. Per-board port
-					// (never blindly 5683): with a shared gateway, board N+1's
-					// DHCP would otherwise fail to bind 5683 (held by board 1)
-					// and steal board 1's forward — host reqs then inject to
-					// the WRONG board while the test polls its own (COAP_RX=0
-					// HOST_ACKS=0 with a healthy boot + association). Shared
-					// scope: one listener per IP, as before (ensureUDPFwdListener
-					// keyed by the shared scope for non-room-pool rooms).
-					uport := ensureUDPFwdListener(room, ipStr, macString)
-
-					// Send structured messages to the frontend
-					client.WriteMutex.Lock()
-					client.Conn.WriteMessage(websocket.TextMessage, []byte("BOARD_IP:"+ipStr))
-					client.Conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("PORT_FORWARD:http://127.0.0.1:%d", port)))
-					if uport > 0 {
-						client.Conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("UDP_FORWARD:127.0.0.1:%d", uport)))
-					}
-					client.WriteMutex.Unlock()
 					break
 				}
 				port++
 			}
 		}
+
+		// Always ensure UDP forward exists and send BOARD_IP / PORT_FORWARD /
+		// UDP_FORWARD on every DHCP lease (not only the first time), so a
+		// reconnected WS or renewed lease always restores the UI link.
+		uport := ensureUDPFwdListener(room, ipStr, macString)
+		client.WriteMutex.Lock()
+		client.Conn.WriteMessage(websocket.TextMessage, []byte("BOARD_IP:"+ipStr))
+		client.Conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("PORT_FORWARD:http://127.0.0.1:%d", port)))
+		if uport > 0 {
+			client.Conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("UDP_FORWARD:127.0.0.1:%d", uport)))
+		}
+		client.WriteMutex.Unlock()
 		dhcpMutex.Unlock()
 	}
 
@@ -719,6 +709,22 @@ func injectToVN(room *Room, boardMAC string, targetIP string, sport uint16, payl
 	return nil
 }
 
+var (
+	proxyLocksMutex sync.Mutex
+	proxyLocks      = make(map[string]*sync.Mutex)
+)
+
+func getProxyLock(targetIP string) *sync.Mutex {
+	proxyLocksMutex.Lock()
+	defer proxyLocksMutex.Unlock()
+	mu, ok := proxyLocks[targetIP]
+	if !ok {
+		mu = &sync.Mutex{}
+		proxyLocks[targetIP] = mu
+	}
+	return mu
+}
+
 func handleProxy(clientConn net.Conn, targetIP string) {
 	defer clientConn.Close()
 
@@ -726,29 +732,51 @@ func handleProxy(clientConn net.Conn, targetIP string) {
 		return
 	}
 
-	destConn, err := globalVN.Dial("tcp", fmt.Sprintf("%s:80", targetIP))
+	// Single-threaded MCU HTTP servers (e.g. Arduino ESP32 WebServer) reset
+	// parallel sockets from browsers (HTML + /favicon.ico + preconnects).
+	// Serialize proxy connections per target IP so concurrent browser requests
+	// queue cleanly instead of hitting connection reset errors.
+	mu := getProxyLock(targetIP)
+	mu.Lock()
+	defer mu.Unlock()
+
+	var destConn net.Conn
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		destConn, err = globalVN.Dial("tcp", fmt.Sprintf("%s:80", targetIP))
+		if err == nil {
+			break
+		}
+		if attempt < 2 {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
 	if err != nil {
 		fmt.Printf("[Port Forward] Failed to connect to %s:80 - %v\n", targetIP, err)
 		return
 	}
 	defer destConn.Close()
 
+	// Prevent a stalled browser keep-alive socket from holding the per-IP lock forever.
+	_ = clientConn.SetDeadline(time.Now().Add(15 * time.Second))
+	_ = destConn.SetDeadline(time.Now().Add(15 * time.Second))
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	go func() {
 		defer wg.Done()
-		io.Copy(destConn, clientConn)
+		_, _ = io.Copy(destConn, clientConn)
 		if cw, ok := destConn.(interface{ CloseWrite() error }); ok {
-			cw.CloseWrite()
+			_ = cw.CloseWrite()
 		}
 	}()
 
 	go func() {
 		defer wg.Done()
-		io.Copy(clientConn, destConn)
+		_, _ = io.Copy(clientConn, destConn)
 		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
-			cw.CloseWrite()
+			_ = cw.CloseWrite()
 		}
 	}()
 
