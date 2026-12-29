@@ -210,11 +210,21 @@ func main() {
 	// Periodic IPv6 Router Advertisements (ESP32 unicast path).
 	go startPeriodicRA()
 
-	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+	healthHandler := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "*")
+		w.Header().Set("Access-Control-Allow-Private-Network", "true")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
+	}
+	http.HandleFunc("/health", healthHandler)
+	http.HandleFunc("/api/status", healthHandler)
 
 	http.HandleFunc("/api/ble-gateway", handleBLEGateway)
 	http.HandleFunc("/api/thread-gateway", handleThreadGateway)
